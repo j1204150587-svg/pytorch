@@ -1,0 +1,139 @@
+--- a/op_plugin/ops/opapi/DivKernelNpuOpApi.cpp
++++ b/op_plugin/ops/opapi/DivKernelNpuOpApi.cpp
+@@ -16,6 +16,125 @@
+ #include "op_plugin/AclOpsInterface.h"
+ #include "op_plugin/OpApiInterface.h"
+ #include "op_plugin/utils/op_api_common.h"
++#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
++#include "torch_npu/csrc/framework/FormatHelper.h"
++#include <atomic>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <string>
++
++namespace op_api {
++namespace side_div {
++enum class Mode { Off, ScalarMul, CompactDiv, CompactMul };
++enum Counter { Eligible, Fallback, Constants, Count };
++static std::atomic<uint64_t> counts[Count]{};
++
++static void write_audit()
++{
++    const char* directory=std::getenv("INFRA_COUNTER_DIR");
++    const char* rank=std::getenv("LOCAL_RANK");
++    if (!directory || !rank || std::strcmp(rank,"0")!=0) return;
++    const std::string file=std::string(directory)+"/side-div-count.json";
++    if (auto* out=std::fopen(file.c_str(),"w")) {
++        std::fprintf(out,"{\"eligible\":%llu,\"fallback\":%llu,\"constants\":%llu}\n",
++                     static_cast<unsigned long long>(counts[Eligible].load()),
++                     static_cast<unsigned long long>(counts[Fallback].load()),
++                     static_cast<unsigned long long>(counts[Constants].load()));
++        std::fclose(out);
++    }
++}
++
++static Mode mode()
++{
++    static const Mode selected = [] {
++        const char* audit=std::getenv("NPU_HSTU_SIDE_DIV_AUDIT");
++        if (audit && std::strcmp(audit,"1")==0) std::atexit(write_audit);
++        const char* value = std::getenv("NPU_HSTU_SIDE_DIV");
++        if (value && std::strcmp(value, "scalar_mul") == 0) return Mode::ScalarMul;
++        if (value && std::strcmp(value, "compact_div") == 0) return Mode::CompactDiv;
++        if (value && std::strcmp(value, "compact_mul") == 0) return Mode::CompactMul;
++        return Mode::Off;
++    }();
++    return selected;
++}
++
++static void increment(Counter c)
++{
++    static const bool enable = [] {
++        const char* opt = std::getenv("NPU_HSTU_SIDE_DIV_AUDIT");
++        return opt && std::strcmp(opt,"1") == 0;
++    }();
++    if (enable) counts[c].fetch_add(1,std::memory_order_relaxed);
++}
++
++static bool eligible(const at::Tensor& x, const at::Scalar& scalar, const at::Tensor& out)
++{
++    if (!(scalar.isIntegral(false) || scalar.isFloatingPoint()) || scalar.toDouble() != 4.0 ||
++        x.layout() != at::kStrided || x.dim() != 4 || x.scalar_type() != at::kBFloat16 ||
++        out.scalar_type() != at::kBFloat16 || x.device().type() != c10::DeviceType::PrivateUse1 ||
++        x.size(0) < 1 || x.size(0) > 4 || x.size(1) < 12 || x.size(1) > 32 ||
++        x.size(2) != 4 || x.size(3) != 64 || x.stride(2) != 0 || x.stride(3) != 1 ||
++        x.stride(1) != 64 || (x.size(0) != 1 && x.stride(0) != 64*x.size(1)) ||
++        x.is_neg() || x.is_conj() || x.has_names() || !out.is_contiguous() ||
++        !at_npu::native::FormatHelper::IsOpInputBaseFormat(x))
++        return false;
++    static const bool available = [] {
++        const auto which = mode();
++        const char* op = which == Mode::ScalarMul ? "aclnnMuls" :
++                         (which == Mode::CompactDiv ? "aclnnDiv" : "aclnnMul");
++        const std::string workspace = std::string(op) + "GetWorkspaceSize";
++        return GetOpApiFuncAddr(op) && GetOpApiFuncAddr(workspace.c_str()) &&
++               c10_npu::option::OptionsManager::GetTaskQueueEnable() == 1;
++    }();
++    return available && c10_npu::currentStreamCaptureStatus() == c10_npu::CaptureStatus::None;
++}
++
++static bool run(const at::Tensor& x, const at::Scalar& scalar, at::Tensor& out)
++{
++    const Mode which = mode();
++    if (which == Mode::Off) return false;
++    if (!eligible(x,scalar,out)) {
++        increment(Fallback);
++        return false;
++    }
++    if (which == Mode::ScalarMul) {
++        const at::Scalar quarter(0.25);
++        EXEC_NPU_CMD(aclnnMuls, x, quarter, out);
++    } else {
++        struct Slot {
++            at::Tensor lanes;
++            c10::DeviceIndex device = -1;
++            c10::StreamId stream = 0;
++        };
++        static thread_local Slot slot;
++        const auto stream = c10_npu::getCurrentNPUStream(x.device().index());
++        if (!slot.lanes.defined() || slot.device != stream.device_index() || slot.stream != stream.id()) {
++            slot.lanes = at::full({1,1,4,1}, which == Mode::CompactDiv ? 4.0 : 0.25, x.options());
++            slot.device = stream.device_index();
++            slot.stream = stream.id();
++            increment(Constants);
++        }
++        const auto extent = x.size(1)*64;
++        const auto compact = x.as_strided({x.size(0),x.size(1),1,64},{extent,64,64,1},x.storage_offset());
++        const auto& lanes = slot.lanes;
++        if (which == Mode::CompactDiv) {
++            EXEC_NPU_CMD(aclnnDiv, compact, lanes, out);
++        } else {
++            EXEC_NPU_CMD(aclnnMul, compact, lanes, out);
++        }
++    }
++    increment(Eligible);
++    return true;
++}
++
++extern "C" __attribute__((visibility("default"))) uint64_t npu_hstu_side_div_count(unsigned index)
++{
++    return index < Count ? counts[index].load(std::memory_order_relaxed) : 0;
++}
++}  // namespace side_div
++}  // namespace op_api
++
+ 
+ namespace op_api {
+ using npu_preparation = at_npu::native::OpPreparation;
+@@ -244,7 +363,9 @@
+         high_type = at::ScalarType::Float;
+     }
+     at::Tensor result = npu_preparation::apply_tensor_without_format(outputSize, self.options().dtype(high_type));
+-    EXEC_NPU_CMD(aclnnDivs, self, other, result);
++    if (!side_div::run(self, other, result)) {
++        EXEC_NPU_CMD(aclnnDivs, self, other, result);
++    }
+     at::namedinference::propagate_names(result, self);
+     return result;
+ }
