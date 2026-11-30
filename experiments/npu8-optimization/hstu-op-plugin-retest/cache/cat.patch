@@ -1,0 +1,263 @@
+--- a/CatKernelNpuOpApi.cpp
++++ b/CatKernelNpuOpApi.cpp
+@@ -18,6 +18,7 @@
+ #include "op_plugin/AclOpsInterface.h"
+ #include "op_plugin/OpApiInterface.h"
+ #include "op_plugin/utils/op_api_common.h"
++#include "long_key_audit.h"
+ 
+ namespace op_api {
+ using npu_preparation = at_npu::native::OpPreparation;
+@@ -145,7 +146,9 @@
+     auto outputSize = cat_npu_output_size_opapi(inputTensors, dim);
+     at::Tensor result =
+         npu_preparation::apply_tensor_without_format(outputSize, inputTensors[0].options().dtype(high_type));
++    #define hit_cache(...) ::hstu_long_key::run(__VA_ARGS__)
+     EXEC_NPU_CMD(aclnnCat, tensor_list, dim, result);
++#undef hit_cache
+     at::namedinference::propagate_names_if_nonempty(result, maybe_outnames);
+     return result;
+ }
+--- /dev/null
++++ b/long_key_bytes.h
+@@ -0,0 +1,73 @@
++// Diagnostic-only capture. Addresses are registered by the native serializer, once per tensor.
++#pragma once
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace hstu_long_key {
++constexpr size_t max_blob = 512 * 1024;
++
++class FullKey {
++public:
++    template<class Serialize>
++    void field(int &offset, int invalid_offset, const char *buffer, Serialize serialize)
++    {
++        offset = 0;
++        serialize();
++        if (offset < 0 || offset == invalid_offset) {
++            invalid_field = true;
++            return;
++        }
++        const size_t count = static_cast<size_t>(offset);
++        size += count;
++        if (size <= max_blob) {
++            bytes.insert(bytes.end(), buffer, buffer + count);
++        }
++    }
++
++    template<class T>
++    void scalar_count(const T &count)
++    {
++        size += sizeof(count);
++        if (size <= max_blob) {
++            const char *p = reinterpret_cast<const char *>(&count);
++            bytes.insert(bytes.end(), p, p + sizeof(count));
++        }
++    }
++
++    int restore(char *buffer, size_t capacity, int invalid_offset) const
++    {
++        if (!valid() || size > capacity) {
++            return invalid_offset;
++        }
++        if (!bytes.empty()) {
++            std::memcpy(buffer, bytes.data(), bytes.size());
++        }
++        return static_cast<int>(size);
++    }
++
++    bool valid() const { return !invalid_field && size == bytes.size(); }
++    size_t size = 0;
++    bool invalid_field = false;
++    std::vector<char> bytes;
++};
++
++class SeenKeys {
++public:
++    // Store full bytes and compare them exactly. A digest is not an equality test.
++    int observe(const FullKey &key)
++    {
++        if (!key.valid()) return -1;
++        auto found = std::find(items.begin(), items.end(), key.bytes);
++        if (found != items.end()) return static_cast<int>(found - items.begin());
++        if (items.size() == 64) return -3;
++        items.push_back(key.bytes);
++        return -2;
++    }
++private:
++    std::vector<std::vector<char>> items;
++};
++} // namespace hstu_long_key
++
+--- /dev/null
++++ b/long_key_audit.h
+@@ -0,0 +1,164 @@
++// Included only by the two changed translation units, after the pinned op_api_common.h.
++#pragma once
++#include "long_key_bytes.h"
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <mutex>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++// Defined by the same shared library's measured op_api_common.cpp. Use its original MurmurHash variant.
++uint64_t gen_hash(const void *key, int len, uint32_t seed);
++namespace hstu_long_key {
++enum class Mode { Off, Audit, Wide };
++
++inline Mode selected_mode()
++{
++    static const Mode mode = [] {
++        const char *s = std::getenv("NPU_OP_PLUGIN_LONG_KEY");
++        if (s && std::strcmp(s, "audit") == 0) return Mode::Audit;
++        if (s && std::strcmp(s, "wide") == 0) return Mode::Wide;
++        return Mode::Off;
++    }();
++    return mode;
++}
++
++struct History {
++    size_t ordinal = 0;
++    SeenKeys keys;
++    std::vector<uintptr_t> addresses;
++};
++
++inline void record(const char *op, size_t count, const History &h, bool available, bool allowed,
++                   const FullKey &key, int stock_offset, uint64_t stock_hash, bool hit,
++                   int prior_key, size_t registered, int changed, bool wide=false, uint64_t effective_hash=0)
++{
++    static const char *path = std::getenv("NPU_OP_PLUGIN_LONG_KEY_LOG");
++    if (!path || !*path) return;
++    FILE *file = std::fopen(path, "a");
++    if (!file) {
++        TORCH_CHECK(false, "Cannot open requested long-key audit log");
++    }
++    std::fprintf(file, "{\"op\":\"%s\",\"pid\":%ld,\"tid\":%ld,\"ordinal\":%zu,\"items\":%zu,"
++        "\"has_api\":%d,\"can_use\":%d,\"key_bytes\":%zu,\"complete\":%d,\"invalid_field\":%d,"
++        "\"stock_offset\":%d,\"stock_hash\":\"%llu\",\"executor_hit\":%d,"
++        "\"equal_prior_index\":%d,\"registered_defined_tensors\":%zu,\"address_changes_vs_previous\":%d,"
++        "\"lookup\":\"%s\",\"effective_hash\":\"%llu\"}\n",
++        op, static_cast<long>(::getpid()), static_cast<long>(::syscall(SYS_gettid)), h.ordinal, count,
++        available, allowed, key.size, allowed && available && key.valid(), key.invalid_field,
++        stock_offset, static_cast<unsigned long long>(stock_hash), hit, prior_key, registered, changed,
++        wide ? "wide_v1" : "stock", static_cast<unsigned long long>(effective_hash));
++    std::fclose(file);
++}
++
++inline bool run(aclrtStream stream, const char *op, void *phase2, at::TensorList tensors, int64_t dim, at::Tensor &out)
++{
++    const Mode mode = selected_mode();
++    if (tensors.size() < 512 || mode == Mode::Off || (mode == Mode::Wide && tensors.size() != 1052)) {
++        return ::hit_cache(stream, op, phase2, tensors, dim, out);
++    }
++    thread_local History cat;
++    thread_local History stack;
++    History &history = std::strcmp(op, "aclnnCat") == 0 ? cat : stack;
++    ++history.ordinal;
++    static const auto get_cache = reinterpret_cast<PTAGetExecCache>(GetOpApiFuncAddr("PTAGetExecCache"));
++    static const auto init_cache = reinterpret_cast<InitPTACacheThreadLocal>(GetOpApiFuncAddr("InitPTACacheThreadLocal"));
++    static const auto set_key = reinterpret_cast<SetPTAHashKey>(GetOpApiFuncAddr("SetPTAHashKey"));
++    static const auto can_use = reinterpret_cast<CanUsePTACache>(GetOpApiFuncAddr("CanUsePTACache"));
++    static const bool logging = [] {
++        const char *p = std::getenv("NPU_OP_PLUGIN_LONG_KEY_LOG");
++        return p && *p;
++    }();
++    const bool available = get_cache && init_cache && set_key;
++    const bool allowed = can_use && can_use(op);
++    FullKey key;
++    if (!available || !allowed) {
++        record(op, tensors.size(), history, available, allowed, key, -1, 0, false, -1, 0, -1);
++        return false;
++    }
++
++    init_cache();
++    key.bytes.reserve(tensors.size()*48 + 128);
++    auto field = [&](const auto &value) {
++        key.field(g_hash_offset, g_hash_buf_max_size, g_hash_buf, [&] { ::add_param_to_buf(value); });
++    };
++    const auto deterministic = at::globalContext().deterministicAlgorithms();
++    if (c10_npu::is_core_control_enabled()) {
++        auto aic_num = c10_npu::GetResInCurrentThread(c10_npu::acl::ACL_RT_DEV_RES_CUBE_CORE);
++        auto aiv_num = c10_npu::GetResInCurrentThread(c10_npu::acl::ACL_RT_DEV_RES_VECTOR_CORE);
++        field(aic_num);
++        field(aiv_num);
++    }
++    const auto device = c10_npu::current_device();
++    field(deterministic);
++    field(std::string(op));
++    std::vector<uintptr_t> addresses;
++    if (logging) addresses.reserve(tensors.size()+1);
++    size_t registered = 0;
++    auto tensor_field = [&](const at::Tensor &tensor) {
++        // Stock tensor encoding performs validation, writes all geometry and registers its current storage address.
++        field(tensor);
++        if (logging) {
++            const bool binds = tensor.defined() && !at_npu::native::OpPreparation::is_scalar_wrapped_to_tensor(tensor);
++            if (binds) ++registered;
++            addresses.push_back(binds ? reinterpret_cast<uintptr_t>(tensor.storage().data()) : 0);
++        }
++    };
++    for (const auto &tensor : tensors) tensor_field(tensor);
++    key.scalar_count(tensors.size()); // native TensorList serializer appends the raw size_t
++    field(dim);
++    tensor_field(out);
++    field(device);
++    field(reinterpret_cast<uintptr_t>(stream));
++    int changed = -1;
++    if (logging && history.addresses.size() == addresses.size()) {
++        changed = 0;
++        for (size_t i = 0; i < addresses.size(); ++i) changed += history.addresses[i] != addresses[i];
++    }
++    if (logging) history.addresses.swap(addresses);
++    const int prior = logging ? history.keys.observe(key) : -1;
++    g_hash_offset = key.restore(g_hash_buf, g_hash_buf_size, g_hash_buf_max_size);
++    const int stock_offset = g_hash_offset;
++    const uint64_t stock_hash = calc_hash_id();
++    uint64_t workspace_size = 0;
++    uint64_t effective_hash = stock_hash;
++    const bool wide = mode == Mode::Wide && key.valid() && key.size > g_hash_buf_size && key.size <= 65536;
++    if (wide) effective_hash = ::gen_hash(key.bytes.data(), static_cast<int>(key.size), 0xdeadb0d7U);
++    if (logging && effective_hash != 0 && key.valid()) {
++        // Diagnostic-only collision observation over the selected call sites. Keep the timed path identical
++        // to stock Mode 1's 64-bit CANN lookup policy.
++        static std::mutex registry_mutex;
++        static std::vector<std::pair<uint64_t,std::vector<char>>> registered_keys;
++        std::lock_guard<std::mutex> guard(registry_mutex);
++        auto found = std::find_if(registered_keys.begin(), registered_keys.end(),
++            [&](const auto &v) { return v.first == effective_hash; });
++        if (found != registered_keys.end()) {
++            TORCH_CHECK(found->second == key.bytes, "Observed 64-bit cache-key collision in diagnostic scope");
++        } else if (registered_keys.size() < 128) {
++            registered_keys.emplace_back(effective_hash,key.bytes);
++        }
++    }
++    set_key(effective_hash);
++    aclOpExecutor *executor = get_cache(effective_hash, &workspace_size);
++    record(op, tensors.size(), history, available, allowed, key, stock_offset, stock_hash,
++           executor != nullptr, prior, registered, changed, wide, effective_hash);
++    if (executor == nullptr) return false;
++    void *workspace_addr = nullptr;
++    at::Tensor workspace_tensor;
++    if (workspace_size != 0) {
++        workspace_tensor = at_npu::native::OpPreparation::unsafe_empty_workspace(workspace_size);
++        workspace_addr = const_cast<void *>(workspace_tensor.storage().data());
++    }
++    auto launch = [workspace_addr, workspace_size, stream, executor, phase2]() -> int {
++        OpApiFunc api = reinterpret_cast<OpApiFunc>(phase2);
++        auto result = api(workspace_addr, workspace_size, executor, stream);
++        NPU_CHECK_ERROR(result, "call failed");
++        return result;
++    };
++    at_npu::native::OpCommand::RunOpApiV2(op, launch);
++    UnInitCacheThreadLocal();
++    return true;
++}
++} // namespace hstu_long_key
++

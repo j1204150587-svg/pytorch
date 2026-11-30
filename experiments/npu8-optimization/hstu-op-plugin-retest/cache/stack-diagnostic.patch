@@ -1,0 +1,20 @@
+--- a/StructKernelNpuOpApi.cpp
++++ b/StructKernelNpuOpApi.cpp
+@@ -17,6 +17,7 @@
+ #include "op_plugin/AclOpsInterface.h"
+ #include "op_plugin/OpApiInterface.h"
+ #include "op_plugin/utils/op_api_common.h"
++#include "long_key_audit.h"
+ #include "op_plugin/utils/dynamic_embedding_scope.h"
+ 
+ namespace op_api {
+@@ -3320,7 +3321,9 @@
+     auto output_dtype_0 = at::native::result_type(tensors);
+     at::Tensor out = npu_preparation::apply_tensor_without_format(output_size_0,
+                                                                 tensors[0].options().dtype(output_dtype_0));
++    #define hit_cache(...) ::hstu_long_key::run(__VA_ARGS__)
+     EXEC_NPU_CMD(aclnnStack, tensors, dim, out);
++#undef hit_cache
+     return out;
+ }
+ 
