@@ -14,6 +14,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 #include <ATen/core/CachingHostAllocator.h>
+#include <ATen/record_function.h>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+#include "torch_npu/csrc/core/npu/NPUCopyAllocationGuard.h"
+#include "torch_npu/csrc/core/npu/NPUGraphsUtils.h"
+#include "torch_npu/csrc/core/npu/NPUStreamUtils.h"
+#include "torch_npu/csrc/core/npu/register/OptionsManager.h"
+#include "torch_npu/csrc/framework/FormatHelper.h"
 
 #include "torch_npu/csrc/core/npu/NPUGuard.h"
 #include "torch_npu/csrc/core/npu/NPUPeerToPeerAccess.h"
@@ -74,6 +84,59 @@ void copy_between_host_and_device_opapi(at::Tensor& dst, const at::Tensor& src, 
     }
 }
 
+namespace {
+
+bool d2dExperimentEnabled(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool validCopyExtent(const at::Tensor& tensor)
+{
+    const auto item_size = tensor.element_size();
+    const auto capacity = tensor.storage().nbytes() / item_size;
+    const auto offset = tensor.storage_offset();
+    return offset >= 0 && static_cast<uint64_t>(offset) <= capacity &&
+           static_cast<uint64_t>(tensor.numel()) <= capacity - offset;
+}
+
+bool matchesQueuedD2D(const at::Tensor& dst, const at::Tensor& src)
+{
+    const auto dtype = src.scalar_type();
+    if ((dtype != at::kBFloat16 && dtype != at::kFloat) || dtype != dst.scalar_type() ||
+        !src.sizes().equals(dst.sizes()) || src.numel() == 0 ||
+        src.is_neg() || dst.is_neg() || !src.is_contiguous() || !dst.is_contiguous() ||
+        FormatHelper::GetFormat(src) != ACL_FORMAT_ND || FormatHelper::GetFormat(dst) != ACL_FORMAT_ND ||
+        src.storage().unsafeGetStorageImpl() == dst.storage().unsafeGetStorageImpl() ||
+        !validCopyExtent(src) || !validCopyExtent(dst)) {
+        return false;
+    }
+    constexpr uintptr_t alignment = 64;
+    if (src.nbytes() % alignment != 0 ||
+        reinterpret_cast<uintptr_t>(src.data_ptr()) % alignment != 0 ||
+        reinterpret_cast<uintptr_t>(dst.data_ptr()) % alignment != 0) {
+        return false;
+    }
+    const auto stream = c10_npu::getCurrentNPUStream();
+    if (c10_npu::option::OptionsManager::GetTaskQueueEnable() != 1 ||
+        c10_npu::detail::isExternalStream(stream) || stream.isSyncLaunchStream() ||
+        c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
+        return false;
+    }
+    // The native allocator only reuses each block on its allocation stream.
+    // Queue publication precedes any later same-stream reuse. Foreign,
+    // shared-storage and cross-stream allocations keep the ACLNN contract.
+    const auto raw = stream.stream(false);
+    const auto& src_ptr = src.storage().data_ptr();
+    const auto& dst_ptr = dst.storage().data_ptr();
+    return src_ptr.get() != dst_ptr.get() &&
+           c10_npu::NPUCachingAllocator::ownsCopyAllocationOnStream(src_ptr, raw) &&
+           c10_npu::NPUCachingAllocator::ownsCopyAllocationOnStream(dst_ptr, raw);
+}
+
+} // namespace
+
 // the format of dst and src is baseformat now, copy d2d
 void copy_d2d_baseformat_opapi(at::Tensor& dst, const at::Tensor& src, bool non_blocking)
 {
@@ -86,6 +149,17 @@ void copy_d2d_baseformat_opapi(at::Tensor& dst, const at::Tensor& src, bool non_
     c10::SmallVector<at::Tensor, N> outputs = {dst};
     CalcuOpUtil::CheckMemoryOverLaps(inputs, outputs);
 
+    static const bool use_memcpy = d2dExperimentEnabled("NPU_EXPERIMENT_GUARDED_D2D");
+    static const bool mark_reference = d2dExperimentEnabled("NPU_EXPERIMENT_D2D_MATCH_MARK");
+    if ((use_memcpy || mark_reference) && matchesQueuedD2D(dst, src)) {
+        RECORD_FUNCTION(use_memcpy ? "NPU42GuardedD2D" : "NPU42MatchedD2D", std::vector<c10::IValue>({}));
+        if (use_memcpy) {
+            copy_d2d_by_memcpy(dst, src, src.numel());
+        } else {
+            EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
+        }
+        return;
+    }
     EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
 }
 

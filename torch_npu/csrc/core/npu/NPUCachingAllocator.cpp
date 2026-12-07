@@ -17,6 +17,7 @@
 
 #include <acl/acl_base.h>
 #include <acl/acl_rt.h>
+#include "torch_npu/csrc/core/npu/NPUCopyAllocationGuard.h"
 #include "torch_npu/csrc/core/npu/interface/AsyncTaskQueueInterface.h"
 #include "torch_npu/csrc/core/npu/NPUCachingAllocator.h"
 #include "torch_npu/csrc/core/npu/NPUAllocatorConfig.h"
@@ -3872,6 +3873,17 @@ public:
 };
 
 NpuCachingAllocator caching_allocator;
+
+bool ownsCopyAllocationOnStream(const c10::DataPtr& data, aclrtStream stream)
+{
+    if (!data.get() || data.get_deleter() != &local_raw_delete || get() != &caching_allocator) {
+        return false;
+    }
+    // Allocation streams are immutable while the caller holds this storage.
+    Block* block = caching_allocator.get_allocated_block(data.get());
+    return block != nullptr && block->stream == stream;
+}
+
 
 REGISTER_ALLOCATOR(c10::DeviceType::PrivateUse1, &caching_allocator);
 
