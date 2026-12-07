@@ -1,3 +1,4 @@
+import os
 import unittest
 import torch
 import numpy as np
@@ -8,6 +9,35 @@ from torch_npu.testing.common_utils import create_common_tensor
 
 
 class TestCopyKernelMemoryFormat(TestCase):
+    @unittest.skipUnless(
+        os.getenv("NPU_EXPERIMENT_GUARDED_D2D") == "1"
+        and os.getenv("NPU_EXPERIMENT_D2D_RECORD_SRC") == "1"
+        and os.getenv("TASK_QUEUE_ENABLE", "1") == "1",
+        "requires the guarded cross-stream copy path",
+    )
+    def test_d2d_copy_retains_cross_stream_source(self):
+        producer, consumer = torch.npu.Stream(), torch.npu.Stream()
+        shape = (65536,)
+        destinations = []
+        pressure = []
+        for value in range(1, 9):
+            with torch.npu.stream(producer):
+                src = torch.full(shape, value, dtype=torch.float32, device="npu")
+            with torch.npu.stream(consumer):
+                dst = torch.empty_like(src)
+                consumer.wait_stream(producer)
+                dst.copy_(src, non_blocking=True)
+                destinations.append(dst)
+            del src
+            # Reuse pressure on the allocation stream while the consumer may still be copying.
+            with torch.npu.stream(producer):
+                pressure.append(torch.full(shape, -1, dtype=torch.float32, device="npu"))
+
+        producer.synchronize()
+        consumer.synchronize()
+        for value, dst in enumerate(destinations, 1):
+            self.assertTrue(torch.all(dst.cpu() == value).item())
+
     def test_h2d_copy_contiguous_tensor(self):
         dtype_list = [np.float16, np.float32, np.int32, np.int64]
         shape_list = [[10, 20], [32, 64, 128], [2, 3, 4, 5]]
