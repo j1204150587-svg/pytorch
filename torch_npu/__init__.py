@@ -4,6 +4,12 @@ import atexit
 import ctypes
 import os
 
+# Configure the HSTU native paths before PyTorch loads the NPU extension.
+os.environ.setdefault("NPU_EXPERIMENT_GUARDED_D2D", "1")
+os.environ.setdefault("NPU_EXPERIMENT_D2D_RECORD_SRC", "1")
+os.environ.setdefault("TORCH_NPU_QUEUE_NOTIFY_FULL_ONLY", "1")
+os.environ.setdefault("NPU_DYNAMIC_REBASE_FORWARD", "1")
+os.environ.setdefault("NPU_DYNAMIC_REBASE_INDICES", "1")
 
 # Disable autoloading before running 'import torch' to avoid circular dependencies
 ORG_AUTOLOAD = os.getenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "1")
