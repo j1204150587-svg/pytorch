@@ -1043,6 +1043,9 @@ private:
     // mapping from block to a stream_set, containing streams on which the block
     // was used while npugraph capturing
     std::unordered_map<Block *, stream_set> block_to_npugraph_stream_uses;
+    // An HCCL Work may erase its own ordinary record on the same stream.
+    // Keep opt-in copy users protected until the allocator has completed free.
+    std::unordered_map<Block *, stream_set> protected_copy_streams;
 
 public:
     DeviceCachingAllocator() : large_blocks(false), small_blocks(true), alloc_trace(new std::vector<TraceEntry>())
@@ -1586,6 +1589,19 @@ public:
         return ShareableHandle{offset, ss.str()};
     }
 
+    void protectCopyStream(Block *block, c10_npu::NPUStream stream)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        protected_copy_streams[block].insert(stream);
+    }
+
+    bool hasProtectedCopyStream(Block *block, c10_npu::NPUStream stream) const
+    {
+        // Caller holds the allocator mutex.
+        auto it = protected_copy_streams.find(block);
+        return it != protected_copy_streams.end() && it->second.count(stream) != 0;
+    }
+
     void recordStream(Block *block, c10_npu::NPUStream stream)
     {
         std::lock_guard<std::recursive_mutex> lock(mutex);
@@ -1599,6 +1615,9 @@ public:
     {
         std::shared_ptr<c10::GatheredContext> context = maybeGatherContext(RecordContext::ALL);
         std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (hasProtectedCopyStream(block, stream)) {
+            return;
+        }
         block->stream_uses.erase(stream);
 
         // free block, lazy destroy block related events
@@ -2402,6 +2421,9 @@ private:
         record_trace(TraceEntry::FREE_COMPLETED, int64_t(block->ptr), block->requested_size, block->stream,
             block->device, context ? context : block->context_when_allocated);
 
+        if (!protected_copy_streams.empty()) {
+            protected_copy_streams.erase(block);
+        }
         block->context_when_allocated = nullptr;
         block->hccl_work_ptr = nullptr;
         size_t original_block_size = block->size;
@@ -3037,7 +3059,8 @@ private:
             stream_set streams(std::move(block->stream_uses));
             AT_ASSERT(block->stream_uses.empty());
             for (auto &stream : streams) {
-                if (block_to_npugraph_stream_uses[block].find(stream) == block_to_npugraph_stream_uses[block].end()) {
+                if (block_to_npugraph_stream_uses[block].find(stream) == block_to_npugraph_stream_uses[block].end() ||
+                    hasProtectedCopyStream(block, stream)) {
                     block->stream_uses.insert(stream);
                 }
             }
@@ -3874,14 +3897,36 @@ public:
 
 NpuCachingAllocator caching_allocator;
 
-bool ownsCopyAllocationOnStream(const c10::DataPtr& data, aclrtStream stream)
+CopyAllocationStream copyAllocationStream(const c10::DataPtr& data, aclrtStream raw)
 {
     if (!data.get() || data.get_deleter() != &local_raw_delete || get() != &caching_allocator) {
-        return false;
+        return CopyAllocationStream::Invalid;
     }
-    // Allocation streams are immutable while the caller holds this storage.
     Block* block = caching_allocator.get_allocated_block(data.get());
-    return block != nullptr && block->stream == stream;
+    if (!block) {
+        return CopyAllocationStream::Invalid;
+    }
+    if (block->stream == raw) {
+        return CopyAllocationStream::Same;
+    }
+    // Leave graph-private allocator/checkpoint lifetimes to the existing path.
+    return block->pool->owner_PrivatePool == nullptr ? CopyAllocationStream::Other : CopyAllocationStream::Invalid;
+}
+
+bool ownsCopyAllocationOnStream(const c10::DataPtr& data, aclrtStream raw)
+{
+    return copyAllocationStream(data, raw) == CopyAllocationStream::Same;
+}
+
+void recordOtherStreamCopySource(const c10::DataPtr& data, const c10_npu::NPUStream& stream)
+{
+    // The caller holds the source storage throughout publication.
+    Block* block = caching_allocator.get_allocated_block(data.get());
+    TORCH_INTERNAL_ASSERT(block != nullptr && get() == &caching_allocator);
+    caching_allocator.device_allocator[block->device]->protectCopyStream(block, stream);
+    // Canonical native record, including tracing, stream-use deduplication,
+    // allocator capture bookkeeping and the normal per-block free event.
+    caching_allocator.recordStream(data, stream);
 }
 
 

@@ -101,7 +101,8 @@ bool validCopyExtent(const at::Tensor& tensor)
            static_cast<uint64_t>(tensor.numel()) <= capacity - offset;
 }
 
-bool matchesQueuedD2D(const at::Tensor& dst, const at::Tensor& src)
+bool matchesQueuedD2D(const at::Tensor& dst, const at::Tensor& src,
+                      const c10_npu::NPUStream& stream, bool allow_other_source, bool& other_source)
 {
     const auto dtype = src.scalar_type();
     if ((dtype != at::kBFloat16 && dtype != at::kFloat) || dtype != dst.scalar_type() ||
@@ -118,7 +119,6 @@ bool matchesQueuedD2D(const at::Tensor& dst, const at::Tensor& src)
         reinterpret_cast<uintptr_t>(dst.data_ptr()) % alignment != 0) {
         return false;
     }
-    const auto stream = c10_npu::getCurrentNPUStream();
     if (c10_npu::option::OptionsManager::GetTaskQueueEnable() != 1 ||
         c10_npu::detail::isExternalStream(stream) || stream.isSyncLaunchStream() ||
         c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
@@ -130,9 +130,12 @@ bool matchesQueuedD2D(const at::Tensor& dst, const at::Tensor& src)
     const auto raw = stream.stream(false);
     const auto& src_ptr = src.storage().data_ptr();
     const auto& dst_ptr = dst.storage().data_ptr();
-    return src_ptr.get() != dst_ptr.get() &&
-           c10_npu::NPUCachingAllocator::ownsCopyAllocationOnStream(src_ptr, raw) &&
-           c10_npu::NPUCachingAllocator::ownsCopyAllocationOnStream(dst_ptr, raw);
+    if (src_ptr.get() == dst_ptr.get()) return false;
+    using c10_npu::NPUCachingAllocator::CopyAllocationStream;
+    const auto src_stream = c10_npu::NPUCachingAllocator::copyAllocationStream(src_ptr, raw);
+    other_source = src_stream == CopyAllocationStream::Other;
+    return (src_stream == CopyAllocationStream::Same || (allow_other_source && other_source)) &&
+        c10_npu::NPUCachingAllocator::ownsCopyAllocationOnStream(dst_ptr, raw);
 }
 
 } // namespace
@@ -151,14 +154,31 @@ void copy_d2d_baseformat_opapi(at::Tensor& dst, const at::Tensor& src, bool non_
 
     static const bool use_memcpy = d2dExperimentEnabled("NPU_EXPERIMENT_GUARDED_D2D");
     static const bool mark_reference = d2dExperimentEnabled("NPU_EXPERIMENT_D2D_MATCH_MARK");
-    if ((use_memcpy || mark_reference) && matchesQueuedD2D(dst, src)) {
-        RECORD_FUNCTION(use_memcpy ? "NPU42GuardedD2D" : "NPU42MatchedD2D", std::vector<c10::IValue>({}));
-        if (use_memcpy) {
-            copy_d2d_by_memcpy(dst, src, src.numel());
-        } else {
-            EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
+    static const bool extend_source = d2dExperimentEnabled("NPU_EXPERIMENT_D2D_RECORD_SRC");
+    static const bool mark_source = d2dExperimentEnabled("NPU_EXPERIMENT_D2D_RECORD_SRC_MARK");
+    if (use_memcpy || mark_reference) {
+        const auto stream = c10_npu::getCurrentNPUStream();
+        bool other_source = false;
+        if (matchesQueuedD2D(dst, src, stream, use_memcpy && (extend_source || mark_source), other_source)) {
+            if (other_source) {
+                RECORD_FUNCTION(extend_source ? "NPU44GuardedSourceD2D" : "NPU44MatchedSourceD2D",
+                                std::vector<c10::IValue>({}));
+                if (extend_source) {
+                    c10_npu::NPUCachingAllocator::recordOtherStreamCopySource(src.storage().data_ptr(), stream);
+                    copy_d2d_by_memcpy(dst, src, src.numel());
+                } else {
+                    EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
+                }
+            } else {
+                RECORD_FUNCTION(use_memcpy ? "NPU42GuardedD2D" : "NPU42MatchedD2D", std::vector<c10::IValue>({}));
+                if (use_memcpy) {
+                    copy_d2d_by_memcpy(dst, src, src.numel());
+                } else {
+                    EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
+                }
+            }
+            return;
         }
-        return;
     }
     EXEC_NPU_CMD(aclnnInplaceCopy, dst, src);
 }
