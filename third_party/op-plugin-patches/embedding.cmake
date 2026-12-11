@@ -1,8 +1,8 @@
-# Stage the measured changes after op-plugin code generation. In particular,
+# Stage the op-plugin changes after code generation. In particular,
 # StructKernelNpuOpApi.cpp is generated and is absent from the submodule tree.
 find_package(Git REQUIRED)
 
-function(patch_embedding_source relative_path)
+function(patch_op_plugin_source relative_path)
   set(original "${PROJECT_SOURCE_DIR}/third_party/op-plugin/${relative_path}")
   get_filename_component(filename "${original}" NAME)
   get_filename_component(original_dir "${original}" DIRECTORY)
@@ -19,7 +19,7 @@ function(patch_embedding_source relative_path)
     COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${output_dir}"
             "${GIT_EXECUTABLE}" -c core.autocrlf=false apply --no-index "${patch_file}"
     COMMAND "${CMAKE_COMMAND}" -E rename "${staging_dir}/${filename}" "${output}"
-    DEPENDS "${original}" "${patch_file}"
+    DEPENDS "${original}" "${patch_file}" ${ARGN}
     WORKING_DIRECTORY "${staging_dir}"
     VERBATIM)
 
@@ -33,6 +33,8 @@ function(patch_embedding_source relative_path)
   set_property(SOURCE "${output}" APPEND PROPERTY INCLUDE_DIRECTORIES "${original_dir}" "${patch_dir}")
 endfunction()
 
-patch_embedding_source(op_plugin/utils/op_api_common.cpp)
-patch_embedding_source(op_plugin/ops/opapi/StructKernelNpuOpApi.cpp)
-patch_embedding_source(op_plugin/ops/opapi/EmbeddingKernelNpuOpApi.cpp)
+patch_op_plugin_source(op_plugin/utils/op_api_common.cpp)
+patch_op_plugin_source(op_plugin/ops/opapi/StructKernelNpuOpApi.cpp)
+patch_op_plugin_source(op_plugin/ops/opapi/EmbeddingKernelNpuOpApi.cpp)
+patch_op_plugin_source(op_plugin/ops/opapi/ArgSortKernelNpuOpApi.cpp
+                       "${CMAKE_CURRENT_LIST_DIR}/IntegerArgsort.h")

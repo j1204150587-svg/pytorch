@@ -1,0 +1,53 @@
+diff --git a/ArgSortKernelNpuOpApi.cpp b/ArgSortKernelNpuOpApi.cpp
+index 360cd43..78dc5b2 100644
+--- a/ArgSortKernelNpuOpApi.cpp
++++ b/ArgSortKernelNpuOpApi.cpp
+@@ -13,15 +13,38 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++#include <cstdlib>
++
++#include "IntegerArgsort.h"
+ #include "op_plugin/AclOpsInterface.h"
+ #include "op_plugin/OpApiInterface.h"
+ #include "op_plugin/utils/op_api_common.h"
++#include "torch_npu/csrc/core/npu/NpuVariables.h"
+ 
+ namespace op_api {
+ using npu_preparation = at_npu::native::OpPreparation;
+ 
++namespace {
++bool use_integer_argsort(const at::Tensor &self, int64_t dim)
++{
++    static const bool enabled = [] {
++        const char *value = std::getenv("TORCH_NPU_EXPERIMENT_INTEGER_ARGSORT");
++        return value == nullptr || (value[0] == '1' && value[1] == '\0');
++    }();
++    if (!enabled || !op_plugin::integer_argsort::can_use(self, dim)) {
++        return false;
++    }
++    const auto soc = c10_npu::GetSocVersion();
++    return soc >= c10_npu::SocVersion::Ascend910_9391 &&
++           soc <= c10_npu::SocVersion::Ascend910_9362;
++}
++} // namespace
++
+ at::Tensor argsort(const at::Tensor &self, int64_t dim, bool descending)
+ {
++    if (use_integer_argsort(self, dim)) {
++        return op_plugin::integer_argsort::sort_indices(self, descending);
++    }
+     if (self.dtype() == at::kInt || self.dtype() == at::kLong) {
+         TORCH_NPU_WARN_ONCE("Warning: kernel [ArgSort] can not support dtype int32 or int64 on AiCore, Now this kernel "
+                             "is running on AiCpu."
+@@ -37,6 +60,9 @@ at::Tensor argsort(const at::Tensor &self, at::Dimname dim, bool descending)
+ 
+ at::Tensor argsort(const at::Tensor &self, bool stable, int64_t dim, bool descending)
+ {
++    if (use_integer_argsort(self, dim)) {
++        return op_plugin::integer_argsort::sort_indices(self, descending);
++    }
+     if (self.dtype() == at::kInt || self.dtype() == at::kLong) {
+         TORCH_NPU_WARN_ONCE("Warning: kernel [ArgSort] can not support dtype int32 or int64 on AiCore, Now this kernel "
+                             "is running on AiCpu."
