@@ -1,14 +1,24 @@
 --- a/StructKernelNpuOpApi.cpp
 +++ b/StructKernelNpuOpApi.cpp
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include "op_plugin/AclOpsInterface.h"
  #include "op_plugin/OpApiInterface.h"
  #include "op_plugin/utils/op_api_common.h"
 +#include "op_plugin/utils/dynamic_embedding_scope.h"
-
++#include "EmbeddingDenseBackwardIndexAdd.h"
+ 
  namespace op_api {
  using npu_preparation = at_npu::native::OpPreparation;
-@@ -1146,6 +1147,7 @@
+@@ -1141,11 +1143,16 @@
+ 
+ at::Tensor embedding_dense_backward(const at::Tensor & grad_output, const at::Tensor & indices, int64_t num_weights, int64_t padding_idx, bool scale_grad_by_freq)
+ {
++    using namespace op_plugin::embedding_index_add_trial;
++    if (supports(grad_output, indices, num_weights, padding_idx, scale_grad_by_freq)) {
++        return accumulate(grad_output, indices, num_weights);
++    }
+     DO_COMPATIBILITY(aclnnEmbeddingDenseBackward, acl_op::embedding_dense_backward(grad_output, indices, num_weights, padding_idx, scale_grad_by_freq));
+     auto output_size_0 = {num_weights, grad_output.size(-1)};
      auto output_dtype_0 = grad_output.scalar_type();
      at::Tensor out = npu_preparation::apply_tensor_without_format(output_size_0,
                                                                  grad_output.options().dtype(output_dtype_0));

@@ -34,7 +34,8 @@ function(patch_op_plugin_source relative_path)
 endfunction()
 
 patch_op_plugin_source(op_plugin/utils/op_api_common.cpp)
-patch_op_plugin_source(op_plugin/ops/opapi/StructKernelNpuOpApi.cpp)
+patch_op_plugin_source(op_plugin/ops/opapi/StructKernelNpuOpApi.cpp
+                       "${CMAKE_CURRENT_LIST_DIR}/EmbeddingDenseBackwardIndexAdd.h")
 patch_op_plugin_source(op_plugin/ops/opapi/EmbeddingKernelNpuOpApi.cpp)
 patch_op_plugin_source(op_plugin/ops/opapi/ArgSortKernelNpuOpApi.cpp
                        "${CMAKE_CURRENT_LIST_DIR}/IntegerArgsort.h")
