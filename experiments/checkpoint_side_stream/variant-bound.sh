@@ -1,0 +1,6 @@
+export Q67_CKPT_FILE="$PWD/overlay/checkpoint_bound.py"
+export PYTHONPATH="$PWD/overlay:$PYTHONPATH"
+export TORCH_NPU_CKPT_SIDE_BOUND=2 TORCH_NPU_CKPT_SIDE_STREAM=1 TORCH_NPU_CKPT_SIDE_AUDIT=0
+if [[ "$mode" = audit ]]; then export TORCH_NPU_CKPT_SIDE_AUDIT=1; fi
+sha256sum "$Q67_CKPT_FILE" overlay/sitecustomize.py
+echo "CHECKPOINT_SIDE $TORCH_NPU_CKPT_SIDE_STREAM AUDIT $TORCH_NPU_CKPT_SIDE_AUDIT"
