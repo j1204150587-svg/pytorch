@@ -1,0 +1,370 @@
+--- a/torch/utils/checkpoint.py
++++ b/torch/utils/checkpoint.py
+@@ -1139,6 +1139,306 @@
+     return fn(*args, **kwargs)
+ 
+ 
++# Opt in only for pure eager non-reentrant checkpoint regions whose non-argument
++# dependencies are immutable until backward is complete. A side stream changes
++# device scheduling, never when Python invokes recomputation.
++import os as _ckpt_os
++import threading as _ckpt_threading
++import functools as _ckpt_functools
++from torch.utils._pytree import tree_leaves as _ckpt_leaves
++from torch.utils._python_dispatch import _get_current_dispatch_mode as _ckpt_mode
++
++_npu_ckpt_enable = _ckpt_os.getenv("TORCH_NPU_CKPT_SIDE_STREAM", "0") == "1"
++_npu_ckpt_audit = _ckpt_os.getenv("TORCH_NPU_CKPT_SIDE_AUDIT", "0") == "1"
++_npu_ckpt_tls = _ckpt_threading.local()
++_npu_ckpt_counts = defaultdict(int)
++
++
++if _npu_ckpt_audit:
++    import atexit as _ckpt_atexit
++    import json as _ckpt_json
++    import sys as _ckpt_sys
++
++    @_ckpt_atexit.register
++    def _npu_ckpt_report():
++        if _npu_ckpt_counts:
++            summary = dict(_npu_ckpt_counts, rank=_ckpt_os.getenv("RANK"),
++                           pid=_ckpt_os.getpid(), enabled=_npu_ckpt_enable, file=__file__)
++            print("NPU_CKPT_SIDE " + _ckpt_json.dumps(summary, sort_keys=True),
++                  file=_ckpt_sys.stderr, flush=True)
++
++
++def _npu_ckpt_inputs(fn, inputs):
++    # A partial can bind tensor args the non-reentrant input saver does not see.
++    roots = [inputs]
++    while isinstance(fn, _ckpt_functools.partial):
++        roots.extend((fn.args, fn.keywords))
++        fn = fn.func
++    return [x for x in _ckpt_leaves(roots) if isinstance(x, torch.Tensor)]
++
++
++def _npu_ckpt_versions(tensors, device):
++    if not tensors or any(type(x) not in (torch.Tensor, torch.nn.Parameter)
++                          or x.device != device or x.layout != torch.strided
++                          or x.is_inference() for x in tensors):
++        return None
++    return tuple((x.data_ptr(), x._version, x.dtype, x.shape, x.stride()) for x in tensors)
++
++
++# For opt-in, single-worker, serial eager backward using the native NPU
++# caching allocator. Keep record_stream as the default lifetime protection.
++import sys as _ckpt_pool_sys
++
++_npu_ckpt_pool = _ckpt_os.getenv("TORCH_NPU_CKPT_SIDE_POOL", "0") == "1"
++
++
++def _npu_ckpt_erase_api():
++    utils = _ckpt_pool_sys.modules.get("torch_npu.npu.utils")
++    return getattr(utils, "_erase_stream", None)
++
++
++class _NpuCheckpointPool:
++    def __init__(self, ticket, side, erase):
++        self.gid = ticket.gid
++        self.module = ticket.module
++        self.origin = ticket.origin
++        self.side = side
++        self.erase = erase
++        self.pending = {}
++        self.closed = False
++
++    def close(self):
++        # The final batch has no following replay. Drop our references
++        # with every allocator stream tag intact, even on another thread.
++        self.closed = True
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_tail"] += len(self.pending)
++        self.pending.clear()
++
++    def retire(self, mark):
++        pending, self.pending = self.pending, {}
++        if (self.closed or self.gid != torch._C._current_graph_task_id()
++                or self.module.current_stream() != self.origin
++                or self.module.is_current_stream_capturing()):
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["pool_guard"] += len(pending)
++            return
++        # The reverse wait is ordered after side.done, and mark precedes
++        # the current origin.wait_event(done). No host synchronize here.
++        with self.module.stream(self.side):
++            self.side.wait_event(mark)
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["pool_wait"] += 1
++            if self.module.current_stream() != self.side:
++                if _npu_ckpt_audit:
++                    _npu_ckpt_counts["pool_guard"] += len(pending)
++                return
++            for key in pending:
++                t = pending[key]
++                # Exactly one tensor in this dictionary. The other two
++                # Python references are the local t and getrefcount's arg.
++                # _storage_Use_Count takes a StorageImpl address. Check
++                # identity again while t pins that exact storage.
++                if (_ckpt_pool_sys.getrefcount(t) != 3 or t._use_count() != 1
++                        or torch._C._storage_address(t) != key
++                        or torch._C._storage_Use_Count(key) != 1):
++                    if _npu_ckpt_audit:
++                        _npu_ckpt_counts["pool_shared"] += 1
++                    continue
++                # Native eraseStream checks that the active stream is the
++                # allocation stream. Its Python binding has no return value.
++                self.erase(t, self.origin)
++                if _npu_ckpt_audit:
++                    _npu_ckpt_counts["pool_erase_call"] += 1
++                    _npu_ckpt_counts["pool_logical_bytes"] += t.numel() * t.element_size()
++        pending.clear()
++
++
++def _npu_ckpt_open_pool(ticket, side, tensors):
++    ref = getattr(_npu_ckpt_tls, "pool_ref", None)
++    pool = ref() if ref is not None else None
++    if pool is None or pool.closed or pool.gid != ticket.gid:
++        erase = _npu_ckpt_erase_api()
++        if (not callable(erase) or _ckpt_pool_sys.implementation.name != "cpython"
++                or not hasattr(torch._C, "_storage_address")
++                or not hasattr(torch._C, "_storage_Use_Count")
++                or not hasattr(torch.Tensor, "_use_count")):
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["pool_unavailable"] += 1
++            return None
++        pool = _NpuCheckpointPool(ticket, side, erase)
++        # Only the current GraphTask owns the bucket between replays.
++        # TLS and tickets hold weak references. A failed GraphTask can
++        # discard its callbacks without pinning saved tensors in TLS.
++        torch.autograd.Variable._execution_engine.queue_callback(pool.close)
++        ref = _npu_ckpt_tls.pool_ref = weakref.ref(pool)
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_open"] += 1
++    elif (pool.module is not ticket.module or pool.origin != ticket.origin
++          or pool.side != side):
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_mismatch"] += 1
++        return None
++    ticket.pool_ref = ref
++    ticket.input_storages = frozenset(torch._C._storage_address(x) for x in tensors)
++    return pool
++
++
++def _npu_ckpt_stash(ticket, tensor):
++    ref = getattr(ticket, "pool_ref", None)
++    pool = ref() if ref is not None else None
++    if (pool is None or pool.closed or ref is not getattr(_npu_ckpt_tls, "pool_ref", None)
++            or pool.gid != torch._C._current_graph_task_id()
++            or getattr(_npu_ckpt_tls, "active", False)
++            or type(tensor) is not torch.Tensor or tensor.requires_grad
++            or tensor.is_inference() or not tensor.numel()):
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_skip"] += 1
++        return
++    key = torch._C._storage_address(tensor)
++    if key in ticket.input_storages:
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_input"] += 1
++        return
++    if key not in pool.pending:
++        pool.pending[key] = tensor
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["pool_stash"] += 1
++    elif _npu_ckpt_audit:
++        _npu_ckpt_counts["pool_duplicate"] += 1
++
++
++class _NpuCheckpointTicket:
++    def __init__(self, module, origin, fn, versions):
++        self.module = module
++        self.origin = origin
++        self.fn = fn
++        self.versions = versions
++        self.ready = origin.record_event()
++        self.gid = None
++        self.done = None
++
++    def consume(self, tensor):
++        if tensor.device.type == "cpu":
++            return
++        if tensor.device != self.origin.device or tensor.layout != torch.strided:
++            raise CheckpointError("Unsupported device or layout in NPU checkpoint replay")
++        stream = self.module.current_stream(self.origin.device)
++        if stream != self.origin:
++            # A secondary consumer must observe the same replay completion.
++            stream.wait_event(self.done)
++        tensor.record_stream(stream)
++        if _npu_ckpt_pool and stream == self.origin:
++            _npu_ckpt_stash(self, tensor)
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["unpack_record"] += 1
++
++
++@contextlib.contextmanager
++def _npu_ckpt_frame(frame, fn, args, kwargs, context_fn, preserve_rng_state, module):
++    parent = getattr(_npu_ckpt_tls, "parent", None)
++    if parent is not None:
++        parent._npu_ckpt_nested = True
++    _npu_ckpt_tls.parent = frame
++    try:
++        if (parent is not None or context_fn is not noop_context_fn
++                or not preserve_rng_state or not frame.early_stop
++                or frame.unpack_error_cb is not None or not module.is_initialized()
++                or _ckpt_mode() is not None or torch.compiler.is_compiling()
++                or torch.jit.is_tracing() or torch._C._current_graph_task_id() != -1
++                or not hasattr(module, "is_current_stream_capturing")
++                or module.is_current_stream_capturing()):
++            yield
++            return
++        origin = module.current_stream()
++        if origin != module.default_stream():
++            yield
++            return
++        versions = _npu_ckpt_versions(_npu_ckpt_inputs(fn, (kwargs, *args)), origin.device)
++        yield
++        if (versions is not None and frame.weak_holders
++                and not getattr(frame, "_npu_ckpt_nested", False)
++                and module.current_stream() == origin
++                and not module.is_current_stream_capturing()):
++            frame._npu_ckpt_ticket = _NpuCheckpointTicket(module, origin, fn, versions)
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["ready"] += 1
++    finally:
++        _npu_ckpt_tls.parent = parent
++
++
++@contextlib.contextmanager
++def _npu_ckpt_replay(frame, gid, args):
++    ticket = getattr(frame, "_npu_ckpt_ticket", None)
++    reason = None
++    if not _npu_ckpt_enable:
++        reason = "disabled"
++    elif ticket is None or not frame.forward_completed:
++        reason = "no_ticket"
++    elif (ticket.gid is not None or not isinstance(gid, int) or gid < 0
++          or gid != torch._C._current_graph_task_id() or torch.is_grad_enabled()
++          or _ckpt_mode() is not None or getattr(_npu_ckpt_tls, "active", False)):
++        reason = "graph"
++    else:
++        module, origin = ticket.module, ticket.origin
++        tensors = _npu_ckpt_inputs(ticket.fn, args)
++        if module.current_stream() != origin or module.is_current_stream_capturing():
++            reason = "stream"
++        elif _npu_ckpt_versions(tensors, origin.device) != ticket.versions:
++            reason = "inputs"
++        else:
++            # A single auxiliary stream per worker and device. No new CPU thread.
++            streams = getattr(_npu_ckpt_tls, "streams", None)
++            if streams is None:
++                streams = _npu_ckpt_tls.streams = {}
++            side = streams.get(origin.device)
++            if side is None:
++                side = streams[origin.device] = module.Stream(device=origin.device)
++            if side == origin:
++                reason = "same_stream"
++    if reason is not None:
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["fallback_" + reason] += 1
++        yield
++        return
++
++    # Saved input dependencies were complete at the end of forward. Waiting on
++    # the current backward tail instead would serialize the two device streams.
++    ticket.gid = gid
++    _npu_ckpt_tls.active = True
++    try:
++        pool = _npu_ckpt_open_pool(ticket, side, tensors) if _npu_ckpt_pool else None
++        side.wait_event(ticket.ready)
++        for tensor in tensors:
++            tensor.record_stream(side)
++        if _npu_ckpt_audit:
++            _npu_ckpt_counts["replay"] += 1
++            _npu_ckpt_counts["input_record"] += len(tensors)
++        try:
++            with module.stream(side):
++                yield
++        finally:
++            # Join on success, checkpoint early stop and arbitrary user errors.
++            # Once started, never fall back by re-running the callable.
++            try:
++                ticket.done = side.record_event()
++                # Record a progress event after earlier main-stream consumers,
++                # before main waits on the current replay's completion.
++                mark = origin.record_event() if pool is not None and pool.pending else None
++                origin.wait_event(ticket.done)
++            except Exception:
++                side.synchronize()
++                raise
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["joined"] += 1
++        # Only on success. The side-stream wait follows done, so this does
++        # not serialize the current replay behind the previous consumer.
++        if mark is not None:
++            pool.retire(mark)
++    finally:
++        _npu_ckpt_tls.active = False
++
++
+ class _checkpoint_hook(torch.autograd.graph.saved_tensors_hooks):
+     def __init__(self, frame) -> None:
+         def pack_hook(x):
+@@ -1165,14 +1465,24 @@
+                 ctx = frame.input_saver.grad_fn
+                 args = ctx.get_args(ctx.saved_tensors)
+ 
+-                try:
+-                    with _recomputation_hook(
+-                        weakref.ref(frame), gid
+-                    ), torch.autograd.enable_grad():
+-                        # See Note: [compiled autograd and checkpoint unpack hook]
+-                        _run_fn_with_dynamo_disabled(frame.recompute_fn, *args)
+-                except _StopRecomputationError:
+-                    pass
++                if _npu_ckpt_enable or _npu_ckpt_audit:
++                    with _npu_ckpt_replay(frame, gid, args):
++                        try:
++                            with _recomputation_hook(
++                                weakref.ref(frame), gid
++                            ), torch.autograd.enable_grad():
++                                _run_fn_with_dynamo_disabled(frame.recompute_fn, *args)
++                        except _StopRecomputationError:
++                            pass
++                else:
++                    try:
++                        with _recomputation_hook(
++                            weakref.ref(frame), gid
++                        ), torch.autograd.enable_grad():
++                            # See Note: [compiled autograd and checkpoint unpack hook]
++                            _run_fn_with_dynamo_disabled(frame.recompute_fn, *args)
++                    except _StopRecomputationError:
++                        pass
+                 frame.is_recomputed[gid] = True
+                 frame.check_recomputed_tensors_match(gid)
+ 
+@@ -1193,6 +1503,10 @@
+                 )
+             _internal_assert(holder.handles[gid] in frame.recomputed[gid])
+             ret = frame.recomputed[gid][holder.handles[gid]]
++            if _npu_ckpt_enable:
++                ticket = getattr(frame, "_npu_ckpt_ticket", None)
++                if ticket is not None and ticket.gid == gid:
++                    ticket.consume(ret)
+             holder.handles[gid] = None
+             return ret
+ 
+@@ -1604,8 +1918,14 @@
+         yield
+         return
+ 
+-    with _checkpoint_hook(new_frame), forward_context:
+-        yield
++    if _npu_ckpt_enable and device_type == "npu":
++        with _npu_ckpt_frame(new_frame, fn, args, kwargs, context_fn,
++                             preserve_rng_state, device_module):
++            with _checkpoint_hook(new_frame), forward_context:
++                yield
++    else:
++        with _checkpoint_hook(new_frame), forward_context:
++            yield
+     new_frame.forward_completed = True
+ 
+     if getattr(device_module, "_initialized", False) and \
