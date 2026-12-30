@@ -1,0 +1,134 @@
+--- a/overlay/checkpoint_storage.py
++++ b/overlay/checkpoint_scratch.py
+@@ -1211,6 +1211,13 @@
+ _int_enabled = _ckpt_os.getenv("TORCH_NPU_CKPT_INTEGRAL", "0") == "1"
+ _reuse_ready = _ckpt_os.getenv("TORCH_NPU_CKPT_REUSE_READY", "0") == "1"
+ _int_demand = _ckpt_os.getenv("TORCH_NPU_CKPT_DEMAND", "0") == "1"
++# Experimental scheduling policy for fresh, private scratch storage.
++# Requires an audited pure, single-stream checkpoint. Never mix policies.
++_scratch = _ckpt_os.getenv("TORCH_NPU_CKPT_SCRATCH", "0") == "1"
++if _scratch:
++    if _int_enabled or _reuse_ready or _int_demand:
++        raise ValueError("Select at most one forward checkpoint policy")
++    _int_enabled = _int_demand = True
+ _int_types = {torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool}
+ 
+ 
+@@ -1252,6 +1259,7 @@
+         # not make out-of-dispatch writes or raw pointer access safe.
+         self._allocations = []
+         self.protected = set()
++        self.fresh = {}  # unpublished origin allocation, first access only
+         _int_count("frames")
+ 
+     def join(self):
+@@ -1273,6 +1281,71 @@
+         return (type(x) is torch.Tensor and x.device == self.origin.device
+                 and not x.requires_grad and x.layout == torch.strided
+                 and x.dtype in _int_types and not x.is_inference())
++
++    @staticmethod
++    def _allocation(schema):
++        # TensorOptions signature. Require a new, non-aliasing result elsewhere.
++        return {"dtype", "layout", "device", "pin_memory"}.issubset(
++            a.name for a in schema.arguments if a.kwarg_only)
++
++    def _scratch_tensor(self, x):
++        return (type(x) is torch.Tensor and x.device == self.origin.device
++                and not x.requires_grad and x.layout == torch.strided
++                and (x.dtype in _int_types or x.is_floating_point())
++                and not x.is_inference() and not x.is_conj() and not x.is_neg()
++                and x.is_contiguous())
++
++    def _take_write(self, schema, args, kw, read, keys):
++        targets = [args[i] if i < len(args) else kw.get(a.name)
++                   for i, a in enumerate(schema.arguments)
++                   if a.alias_info and a.alias_info.is_write]
++        if (len(targets) != 1 or not all(self._scratch_tensor(x) for x in read)
++                or len(read) != len(keys) or len(set(keys)) != len(keys)
++                or not any(x.dtype in _int_types for x in read)
++                or self.protected
++                or self.private or type(targets[0]) is not torch.Tensor):
++            return None
++        target = targets[0]
++        key = _int_key(target)
++        slot = self.fresh.get(key)
++        if (slot is None or slot[1] != target._version
++                or not _int_same(slot[0], target) or target._is_view()
++                or target.storage_offset() or not target.is_floating_point()):
++            return None
++        written = next(a for a in schema.arguments if a.alias_info and a.alias_info.is_write)
++        if (not schema.returns[0].alias_info
++                or schema.returns[0].alias_info.before_set != written.alias_info.before_set):
++            return None
++        return target
++
++    def _issue_write(self, func, args, kw, target, read, keys):
++        # All inputs were last used on origin. Publish their *current* state.
++        # Stream registration protects allocator reuse. The private key forces
++        # a join before any aliased access, even a read through a distinct view.
++        self.side.wait_event(self.origin.record_event())
++        _int_count("scratch_wait")
++        try:
++            for k, x in zip(keys, read):
++                x.record_stream(self.side)
++                self.protected.add(k)
++            key = _int_key(target)
++            self.produced.pop(key, None)
++            self.private[key] = target
++            with self.mod.stream(self.side):
++                out = func(*args, **kw)
++            _int_count("scratch_write")
++            _int_count("calls")
++            if _npu_ckpt_audit:
++                _int_count("op_" + str(func))
++            if not self._scratch_tensor(out) or not _int_same(out, target):
++                self.side.synchronize()
++                self.join()
++                self.disabled = True
++                _int_count("unexpected")
++            return out
++        except BaseException:
++            self.side.synchronize()
++            raise
+ 
+     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+         if _npu_ckpt_audit:
+@@ -1311,6 +1384,23 @@
+                           and kw.get("dtype", torch.int64) in _int_types)))
+         keys = [_int_key(x) for x in read if type(x) in (torch.Tensor, torch.nn.Parameter) and x.layout == torch.strided
+                 and x.device == self.origin.device]
++        if _scratch:
++            opaque_call = func.namespace != "aten" or len(keys) != len(read)
++            write = None
++            if (regular and mutable and alias is not None and alias.is_write
++                    and torch.Tag.dynamic_output_shape not in func.tags
++                    and torch.Tag.data_dependent_output not in func.tags):
++                write = self._take_write(schema, args, kw, read, keys)
++            if opaque_call:
++                self.fresh.clear()
++            else:
++                for k in keys:
++                    self.fresh.pop(k, None)
++            if write is not None:
++                return self._issue_write(func, args, kw, write, read, keys)
++            # Source arithmetic stays on its original stream. Only private
++            # factories and writes can create an independent side chain.
++            move = move and (mutable or (alias is None and self._allocation(schema)))
+         if move:
+             move = all(k in self.private or (k in self.produced
+                          and x._version == self.produced[k][1]) for x, k in zip(read, keys))
+@@ -1357,6 +1447,13 @@
+                 for k in keys:
+                     self.produced.pop(k, None)
+             out = func(*args, **kw)
++            if (_scratch and regular and alias is None and not mutable and not opaque
++                    and self._allocation(schema) and self._scratch_tensor(out)
++                    and out.is_floating_point() and not out._is_view()
++                    and not out.storage_offset() and _int_key(out) not in keys
++                    and _int_key(out) not in self.private and out.numel()):
++                self.fresh[_int_key(out)] = (out.detach(), out._version)
++                _int_count("scratch_fresh")
+             if not mutable and func.namespace == "aten":
+                 for x in (out if isinstance(out, (tuple, list)) else (out,)):
+                     if (self.plain(x) and not x._is_view() and _int_key(x) not in keys
