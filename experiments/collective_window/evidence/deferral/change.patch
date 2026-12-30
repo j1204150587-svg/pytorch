@@ -1,0 +1,50 @@
+--- a/torch/autograd/profiler.py
++++ b/torch/autograd/profiler.py
+@@ -8,6 +8,7 @@
+ from warnings import warn
+ 
+ import torch
++import _npu_collective_window as _npu_window
+ import torch.cuda
+ from torch._C import _get_privateuse1_backend_name
+ from torch._C._profiler import _ExperimentalConfig
+@@ -801,9 +802,13 @@
+         self.record = torch.ops.profiler._record_function_enter_new(
+             self.name, self.args
+         )
++        if not torch.jit.is_scripting():
++            _npu_window.enter()
+         return self
+ 
+     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any):
++        if not torch.jit.is_scripting():
++            _npu_window.leave(exc_type, exc_value, traceback)
+         if not self.run_callbacks_on_exit:
+             return
+ 
+--- a/torch/distributed/distributed_c10d.py
++++ b/torch/distributed/distributed_c10d.py
+@@ -21,6 +21,7 @@
+ from typing_extensions import deprecated
+ 
+ import torch
++import _npu_collective_window as _npu_window
+ from torch._C import _DistStoreError as DistStoreError
+ from torch._C._distributed_c10d import (
+     _DistributedBackendOptions,
+@@ -4027,6 +4028,7 @@
+ 
+ 
+ @_exception_logger
++@_npu_window.collective
+ def all_gather_into_tensor(output_tensor, input_tensor, group=None, async_op=False):
+     """
+     Gather tensors from all ranks and put them in a single output tensor.
+@@ -4499,6 +4501,7 @@
+ 
+ 
+ @_exception_logger
++@_npu_window.collective
+ def reduce_scatter_tensor(output, input, op=ReduceOp.SUM, group=None, async_op=False):
+     """
+     Reduces, then scatters a tensor to all ranks in a group.
