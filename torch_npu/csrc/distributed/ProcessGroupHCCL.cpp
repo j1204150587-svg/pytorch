@@ -3418,9 +3418,31 @@ bool stageReadOnlyInput(std::vector<at::Tensor>& inputs,
         return false;
     }
     size_t free = 0, total = 0;
-    if (aclrtGetMemInfo(ACL_HBM_MEM, &free, &total) != ACL_SUCCESS ||
-        free < src.nbytes() + (1ULL << 30)) {
+    if (aclrtGetMemInfo(ACL_HBM_MEM, &free, &total) != ACL_SUCCESS || free < (512ULL << 20)) {
         return false;
+    }
+    if (free < src.nbytes() + (1ULL << 30)) {
+        // Runtime free bytes exclude the allocator cache. This is only an
+        // admission hint. Never keep pointers or bypass normal allocation.
+        bool reusable = false;
+        const auto snapshot = c10_npu::NPUCachingAllocator::snapshot();
+        for (const auto& segment : snapshot.segments) {
+            if (segment.device != src.get_device() || segment.stream != caller.stream(false) ||
+                !segment.is_large || segment.is_expandable ||
+                segment.owner_private_pool_id.first || segment.owner_private_pool_id.second) {
+                continue;
+            }
+            reusable = std::any_of(segment.blocks.begin(), segment.blocks.end(), [&](const auto& block) {
+                return !block.active && !block.allocated && block.size > 0 &&
+                    static_cast<size_t>(block.size) >= src.nbytes() + 512;
+            });
+            if (reusable) {
+                break;
+            }
+        }
+        if (!reusable) {
+            return false;
+        }
     }
     at::NoGradGuard guard;
     at::Tensor tmp;
