@@ -1,0 +1,51 @@
+--- a/overlay/checkpoint_demand.py
++++ b/overlay/checkpoint_demand.py
+@@ -1245,7 +1245,12 @@
+         self.side = pool[origin.device]
+         self.disabled = self.side == origin
+         self.produced = {}  # StorageImpl -> retained tensor, version, ready event
+-        self.private = {}   # only allocations on side, before publication
++        self.private = {}   # live aliases for the original layout/version guard
++        # Never publish via a caller-visible TensorImpl. A same-layout alias
++        # may later be rebound with .data, bypassing the dispatcher. Hold one
++        # separate TensorImpl per private StorageImpl until join. This does
++        # not make out-of-dispatch writes or raw pointer access safe.
++        self._allocations = []
+         self.protected = set()
+         _int_count("frames")
+ 
+@@ -1253,7 +1258,7 @@
+         if self.private or self.protected:
+             try:
+                 self.origin.wait_event(self.side.record_event())
+-                for x in self.private.values():
++                for x in self._allocations:
+                     x.record_stream(self.origin)
+                 _int_count("join")
+             except BaseException:
+@@ -1261,6 +1266,7 @@
+                 raise
+             finally:
+                 self.private.clear()
++                self._allocations.clear()
+                 self.protected.clear()
+ 
+     def plain(self, x):
+@@ -1394,7 +1400,16 @@
+             self.join()
+             _int_count("unexpected")
+             return out
+-        self.private[_int_key(out)] = out
++        key = _int_key(out)
++        if not mutable or key not in self.private:
++            try:
++                # No data copy. detach below ADInplaceOrView may have a
++                # different version counter, so never use it in _int_same.
++                self._allocations.append(out.detach())
++            except BaseException:
++                self.side.synchronize()
++                raise
++        self.private[key] = out
+         return out
+ 
+ 
