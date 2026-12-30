@@ -9,6 +9,7 @@
 #include <iostream>
 #include <functional>
 #include <cstdlib>
+#include <cstdio>
 #include <linux/limits.h>
 #include <filesystem>
 #include <cerrno>
@@ -3348,6 +3349,103 @@ bool has_empty_tensor(const std::vector<at::Tensor>& tensors)
     return false;
 }
 
+// Optional read-only transport staging. The payload, output binding and
+// collective are unchanged. Never use for in-place writes or reductions.
+namespace {
+bool stageEnvOn(const char* name)
+{
+    const char* value = std::getenv(name);
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+bool plainTransportStorage(const at::Tensor& t)
+{
+    if (!t.defined() || t.device().type() != c10::DeviceType::PrivateUse1 ||
+        t.layout() != at::kStrided || !t.is_contiguous() || !t.has_storage() ||
+        t.is_conj() || t.is_neg() || t.is_quantized() ||
+        t.key_set().has(c10::DispatchKey::Python) ||
+        !at_npu::native::FormatHelper::IsBaseFormatType(t)) {
+        return false;
+    }
+    auto* allocator = c10_npu::NPUCachingAllocator::get();
+    const auto& ptr = t.storage().data_ptr();
+    return allocator && ptr.get() && ptr.get_deleter() == allocator->raw_deleter() &&
+        ptr.get_deleter() != nullptr &&
+        (reinterpret_cast<uintptr_t>(ptr.get()) % 512 == 0);
+}
+
+bool stageReadOnlyInput(std::vector<at::Tensor>& inputs,
+                        const std::vector<at::Tensor>& outputs,
+                        int localSlot, bool grouped)
+{
+    static const bool enabled = stageEnvOn("TORCH_NPU_HCCL_STAGE_INPUT");
+    static const bool audit = stageEnvOn("TORCH_NPU_HCCL_STAGE_AUDIT");
+    if (!enabled || grouped || inputs.size() != 1 || outputs.size() != 1) {
+        return false;
+    }
+    const auto& src = inputs.front();
+    const auto& dst = outputs.front();
+    constexpr size_t minBytes = 512ULL << 20;
+    if (!plainTransportStorage(src) || !plainTransportStorage(dst) ||
+        src.device() != dst.device() || src.scalar_type() != dst.scalar_type() ||
+        src.storage_offset() <= 0 ||
+        (at::GradMode::is_enabled() && (src.requires_grad() || dst.requires_grad())) ||
+        src.nbytes() < minBytes || dst.numel() == 0 ||
+        src.scalar_type() != at::kBFloat16) {
+        return false;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(src.data_ptr());
+    const auto out = reinterpret_cast<uintptr_t>(dst.data_ptr());
+    if (addr % 32 == 0 || out % 512 != 0) {
+        return false;
+    }
+    // A caller with an in-place contract must supply an exact local slot.
+    // Other protocols pass -1 to require entirely independent storages.
+    if (src.storage().is_alias_of(dst.storage()) &&
+        (localSlot < 0 || dst.nbytes() / src.nbytes() <= static_cast<size_t>(localSlot) ||
+         addr != out + static_cast<size_t>(localSlot) * src.nbytes())) {
+        return false;
+    }
+    if (c10_npu::option::OptionsManager::GetMultiStreamMemoryReuse() != c10_npu::option::ERASE_RECORD_STREAM ||
+        c10_npu::option::OptionsManager::IsHcclZeroCopyEnable() ||
+        at_npu::native::env::CheckOpHookEnable() ||
+        c10_npu::current_device() != src.get_device() ||
+        c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
+        return false;
+    }
+    const auto caller = c10_npu::getCurrentNPUStream(src.get_device());
+    if (caller != c10_npu::getDefaultNPUStream(src.get_device())) {
+        return false;
+    }
+    size_t free = 0, total = 0;
+    if (aclrtGetMemInfo(ACL_HBM_MEM, &free, &total) != ACL_SUCCESS ||
+        free < src.nbytes() + (1ULL << 30)) {
+        return false;
+    }
+    at::NoGradGuard guard;
+    at::Tensor tmp;
+    try {
+        tmp = at::empty(src.sizes(), src.options().requires_grad(false));
+    } catch (const c10::OutOfMemoryError&) {
+        return false;
+    }
+    if (!plainTransportStorage(tmp) || reinterpret_cast<uintptr_t>(tmp.data_ptr()) % 512 != 0) {
+        return false;
+    }
+    // Queue on the original producing stream before collective() records its
+    // dependency. Keep the source protected for this read. The ordinary
+    // collective path records tmp on the HCCL stream, and pre() retains it.
+    c10_npu::NPUCachingAllocator::recordStream(src.storage().data_ptr(), caller);
+    tmp.copy_(src, true);
+    if (audit) {
+        std::fprintf(stderr, "NPU_STAGE_HIT device=%d bytes=%zu mod512=%zu free=%zu slot=%d\n",
+                     static_cast<int>(src.get_device()), src.nbytes(), static_cast<size_t>(addr % 512), free, localSlot);
+    }
+    inputs.front() = std::move(tmp);
+    return true;
+}
+} // namespace
+
 std::vector<at::Tensor> cast_to_origin_format(const std::vector<at::Tensor>& inputTensors)
 {
     std::vector<at::Tensor> inputTensors_;
@@ -5857,6 +5955,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::allgather_togather(
     }
 
     auto inputTensors_ = cast_to_origin_format(inputTensors);
+    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors, rank_, coalescing_state_ != 0);
     return collective(
         inputTensors_,
         outputTensors,
@@ -5886,7 +5985,11 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::allgather_togather(
 
             return HCCL_SUCCESS;
         },
-        [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
+        [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
+            if (staged) {
+                work->lazyDestroy(inputTensors_);
+            }
+        },
         [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
         c10d::OpType::ALLGATHER,
         opts.asyncOp);
@@ -5914,6 +6017,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::_allgather_base(
 
     auto inputTensors_ = cast_to_origin_format(inputTensors);
 
+    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors, rank_, coalescing_state_ != 0);
     return collective(
         inputTensors_,
         outputTensors,
@@ -5943,7 +6047,11 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::_allgather_base(
 
             return HCCL_SUCCESS;
         },
-        [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
+        [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
+            if (staged) {
+                work->lazyDestroy(inputTensors_);
+            }
+        },
         [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
         c10d::OpType::ALLGATHER,
         opts.asyncOp);
@@ -7021,6 +7129,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::alltoall_base(
         uint64_t input_counts = static_cast<uint64_t>(inputTensor.numel() / ranks);
         check_npu_tensors_different_devices(inputTensors);
         check_npu_tensors_different_devices(outputTensors);
+        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_, -1, coalescing_state_ != 0);
         return collective(
             inputTensors_,
             outputTensors_,
@@ -7065,7 +7174,11 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::alltoall_base(
                     at_npu::native::OpCommand::RunOpApiV3("HcclAlltoAll", hccl_call, false, &stream);
                     return HCCL_SUCCESS;
                 },
-            [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
+            [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
+                if (staged) {
+                    work->lazyDestroy(inputTensors_);
+                }
+            },
             [&](std::vector<c10_npu::NPUStream>& hcclStreams, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
                 for (size_t i = 0; i < outputTensors_.size(); ++i) {
                     c10_npu::NPUStreamGuard guard(hcclStreams[i]);
@@ -7125,6 +7238,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::alltoall_base(
         }
         check_npu_tensors_different_devices(inputTensors);
         check_npu_tensors_different_devices(outputTensors);
+        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_, -1, coalescing_state_ != 0);
         return collective(
             inputTensors_,
             outputTensors_,
@@ -7172,7 +7286,11 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupHCCL::alltoall_base(
 
                 return HCCL_SUCCESS;
             },
-            [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>&) {},
+            [&](std::vector<c10_npu::NPUStream>&, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
+                if (staged) {
+                    work->lazyDestroy(inputTensors_);
+                }
+            },
             [&](std::vector<c10_npu::NPUStream>& hcclStreams, c10::intrusive_ptr<ProcessGroupHCCL::WorkHCCL>& work) {
                 for (size_t i = 0; i < outputTensors_.size(); ++i) {
                     c10_npu::NPUStreamGuard guard(hcclStreams[i]);
