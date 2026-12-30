@@ -1,0 +1,106 @@
+--- a/torch_npu/csrc/distributed/ProcessGroupHCCL.cpp
++++ b/torch_npu/csrc/distributed/ProcessGroupHCCL.cpp
+@@ -3368,25 +3368,37 @@
+         return false;
+     }
+     auto* allocator = c10_npu::NPUCachingAllocator::get();
++    // A pluggable or uncached allocator can also match its own raw_deleter.
++    // Native recordStream looks up the original allocation, not an adjusted base.
+     const auto& ptr = t.storage().data_ptr();
+-    return allocator && ptr.get() && ptr.get_deleter() == allocator->raw_deleter() &&
++    return allocator && t.storage().allocator() == allocator &&
++        ptr.get() && ptr.get() == ptr.get_context() &&
++        ptr.get_deleter() == allocator->raw_deleter() &&
+         ptr.get_deleter() != nullptr &&
+         (reinterpret_cast<uintptr_t>(ptr.get()) % 512 == 0);
+ }
+ 
+ bool stageReadOnlyInput(std::vector<at::Tensor>& inputs,
+                         const std::vector<at::Tensor>& outputs,
+-                        int localSlot, bool grouped)
++                        const std::vector<at::Tensor>& originalInputs,
++                        const std::vector<at::Tensor>& originalOutputs,
++                        int localSlot, int groupSize, bool grouped)
+ {
+     static const bool enabled = stageEnvOn("TORCH_NPU_HCCL_STAGE_INPUT");
+     static const bool audit = stageEnvOn("TORCH_NPU_HCCL_STAGE_AUDIT");
+-    if (!enabled || grouped || inputs.size() != 1 || outputs.size() != 1) {
++    if (!enabled || grouped || inputs.size() != 1 || outputs.size() != 1 ||
++        originalInputs.size() != 1 || originalOutputs.size() != 1) {
+         return false;
+     }
+     const auto& src = inputs.front();
+     const auto& dst = outputs.front();
+     constexpr size_t minBytes = 512ULL << 20;
+-    if (!plainTransportStorage(src) || !plainTransportStorage(dst) ||
++    // Reject format-cast temporaries, including AllToAll output copy-back.
++    auto* allocator = c10_npu::NPUCachingAllocator::get();
++    if (!src.is_same(originalInputs.front()) || !dst.is_same(originalOutputs.front()) ||
++        !allocator || allocator->name() != "native" ||
++        c10_npu::option::OptionsManager::CheckForceUncached() ||
++        !plainTransportStorage(src) || !plainTransportStorage(dst) ||
+         src.device() != dst.device() || src.scalar_type() != dst.scalar_type() ||
+         src.storage_offset() <= 0 ||
+         (at::GradMode::is_enabled() && (src.requires_grad() || dst.requires_grad())) ||
+@@ -3394,6 +3406,11 @@
+         src.scalar_type() != at::kBFloat16) {
+         return false;
+     }
++    // Check both AllGather entry points without multiplying tensor lengths.
++    if (localSlot >= 0 && (localSlot >= groupSize || dst.numel() % src.numel() != 0 ||
++                           dst.numel() / src.numel() != groupSize)) {
++        return false;
++    }
+     const auto addr = reinterpret_cast<uintptr_t>(src.data_ptr());
+     const auto out = reinterpret_cast<uintptr_t>(dst.data_ptr());
+     if (addr % 32 == 0 || out % 512 != 0) {
+@@ -3408,6 +3425,9 @@
+     }
+     if (c10_npu::option::OptionsManager::GetMultiStreamMemoryReuse() != c10_npu::option::ERASE_RECORD_STREAM ||
+         c10_npu::option::OptionsManager::IsHcclZeroCopyEnable() ||
++        // NSLB uses storage size. Silent checks branch on requires_grad.
++        nslb_path != nullptr ||
++        c10_npu::option::OptionsManager::GetSilenceCheckFlag() != c10_npu::option::CHECK_CLOSE ||
+         at_npu::native::env::CheckOpHookEnable() ||
+         c10_npu::current_device() != src.get_device() ||
+         c10_npu::currentStreamCaptureStatusMayInitCtx() != c10_npu::CaptureStatus::None) {
+@@ -5977,7 +5997,8 @@
+     }
+ 
+     auto inputTensors_ = cast_to_origin_format(inputTensors);
+-    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors, rank_, coalescing_state_ != 0);
++    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors,
++        inputTensors, outputTensors, rank_, size_, coalescing_state_ != 0);
+     return collective(
+         inputTensors_,
+         outputTensors,
+@@ -6039,7 +6060,8 @@
+ 
+     auto inputTensors_ = cast_to_origin_format(inputTensors);
+ 
+-    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors, rank_, coalescing_state_ != 0);
++    const bool staged = stageReadOnlyInput(inputTensors_, outputTensors,
++        inputTensors, outputTensors, rank_, size_, coalescing_state_ != 0);
+     return collective(
+         inputTensors_,
+         outputTensors,
+@@ -7151,7 +7173,8 @@
+         uint64_t input_counts = static_cast<uint64_t>(inputTensor.numel() / ranks);
+         check_npu_tensors_different_devices(inputTensors);
+         check_npu_tensors_different_devices(outputTensors);
+-        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_, -1, coalescing_state_ != 0);
++        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_,
++            inputTensors, outputTensors, -1, size_, coalescing_state_ != 0);
+         return collective(
+             inputTensors_,
+             outputTensors_,
+@@ -7260,7 +7283,8 @@
+         }
+         check_npu_tensors_different_devices(inputTensors);
+         check_npu_tensors_different_devices(outputTensors);
+-        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_, -1, coalescing_state_ != 0);
++        const bool staged = stageReadOnlyInput(inputTensors_, outputTensors_,
++            inputTensors, outputTensors, -1, size_, coalescing_state_ != 0);
+         return collective(
+             inputTensors_,
+             outputTensors_,
