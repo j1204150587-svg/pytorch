@@ -1711,6 +1711,36 @@ public:
         npu_events.clear();
     }
 
+    // A read-only admission hint. The caller must still use normal allocation.
+    // Do not drain events or update reuse statistics here.
+    bool stagingPoolQuery(int device, aclrtStream stream, size_t bytes, bool* available)
+    {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        if (record_history || !captures_underway.empty() ||
+            !needs_events_deferred_until_no_capture.empty()) {
+            return false;
+        }
+        if (!available) {
+            return true;  // Check other devices for observable snapshot effects.
+        }
+        *available = false;
+        Block key(device, stream, bytes);
+        const auto& pool = large_blocks.blocks;
+        for (auto pos = pool.lower_bound(&key); pos != pool.end() && (*pos)->stream == stream; ++pos) {
+            const Block* block = *pos;
+            if (block->device != device || block->pool != &large_blocks ||
+                block->pool->owner_PrivatePool || block->allocated || block->event_count != 0 ||
+                !block->stream_uses.empty() || !block->mapped) {
+                return false;  // unexpected bookkeeping, use the original query
+            }
+            if (!block->expandable_segment_) {
+                *available = true;
+                break;
+            }
+        }
+        return true;
+    }
+
     /* * Retrieves info (total size + largest block) of the memory cache * */
     void cacheInfo(size_t *total, size_t *largest)
     {
@@ -3896,6 +3926,24 @@ public:
 };
 
 NpuCachingAllocator caching_allocator;
+
+// This hidden helper never leases a block or returns an address. False asks
+// the caller to consult the unchanged snapshot path. Acquire one lock at a time.
+bool queryStagingCapacity(int device, aclrtStream stream, size_t bytes, bool& available)
+{
+    const auto& devices = caching_allocator.device_allocator;
+    if (get() != &caching_allocator || device < 0 || static_cast<size_t>(device) >= devices.size() ||
+        bytes == 0 || !devices[device]) {
+        return false;
+    }
+    for (size_t i = 0; i < devices.size(); ++i) {
+        if (i != static_cast<size_t>(device) && devices[i] &&
+            !devices[i]->stagingPoolQuery(static_cast<int>(i), stream, bytes, nullptr)) {
+            return false;
+        }
+    }
+    return devices[device]->stagingPoolQuery(device, stream, bytes, &available);
+}
 
 CopyAllocationStream copyAllocationStream(const c10::DataPtr& data, aclrtStream raw)
 {

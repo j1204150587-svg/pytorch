@@ -70,6 +70,12 @@ namespace py = pybind11;
 using namespace py::literals;
 #endif
 
+namespace c10_npu {
+namespace NPUCachingAllocator {
+bool queryStagingCapacity(int device, aclrtStream stream, size_t bytes, bool& available);
+}
+} // namespace c10_npu
+
 namespace c10d_npu {
 namespace {
 static constexpr uint32_t kOpWaitTimeoutOffset = 30U; // second
@@ -3425,19 +3431,33 @@ bool stageReadOnlyInput(std::vector<at::Tensor>& inputs,
         // Runtime free bytes exclude the allocator cache. This is only an
         // admission hint. Never keep pointers or bypass normal allocation.
         bool reusable = false;
-        const auto snapshot = c10_npu::NPUCachingAllocator::snapshot();
-        for (const auto& segment : snapshot.segments) {
-            if (segment.device != src.get_device() || segment.stream != caller.stream(false) ||
-                !segment.is_large || segment.is_expandable ||
-                segment.owner_private_pool_id.first || segment.owner_private_pool_id.second) {
-                continue;
+        static const bool lookup = stageEnvOn("TORCH_NPU_HCCL_STAGE_LOOKUP");
+        bool cached = false;
+        const bool known = lookup && c10_npu::NPUCachingAllocator::queryStagingCapacity(
+            src.get_device(), caller.stream(false), src.nbytes() + 512, cached);
+        if (known && !audit) {
+            reusable = cached;
+        } else {
+            const auto snapshot = c10_npu::NPUCachingAllocator::snapshot();
+            for (const auto& segment : snapshot.segments) {
+                if (segment.device != src.get_device() || segment.stream != caller.stream(false) ||
+                    !segment.is_large || segment.is_expandable ||
+                    segment.owner_private_pool_id.first || segment.owner_private_pool_id.second) {
+                    continue;
+                }
+                reusable = std::any_of(segment.blocks.begin(), segment.blocks.end(), [&](const auto& block) {
+                    return !block.active && !block.allocated && block.size > 0 &&
+                        static_cast<size_t>(block.size) >= src.nbytes() + 512;
+                });
+                if (reusable) {
+                    break;
+                }
             }
-            reusable = std::any_of(segment.blocks.begin(), segment.blocks.end(), [&](const auto& block) {
-                return !block.active && !block.allocated && block.size > 0 &&
-                    static_cast<size_t>(block.size) >= src.nbytes() + 512;
-            });
-            if (reusable) {
-                break;
+            if (audit) {
+                std::fprintf(stderr,
+                    "NPU_LOOKUP device=%d on=%d known=%d cached=%d snapshot=%d need=%zu free=%zu\n",
+                    src.get_device(), int(lookup), int(known), int(cached), int(reusable),
+                    src.nbytes() + 512, free);
             }
         }
         if (!reusable) {
