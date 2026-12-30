@@ -1,0 +1,90 @@
+--- a/overlay/checkpoint_scratch.py
++++ b/overlay/checkpoint_scratch.py
+@@ -1295,6 +1295,24 @@
+                 and not x.is_inference() and not x.is_conj() and not x.is_neg()
+                 and x.is_contiguous())
+ 
++    @staticmethod
++    def _scratch_identity(t):
++        st = t.untyped_storage()
++        return (st._cdata, st.data_ptr(), st.nbytes(), t.dtype,
++                tuple(t.size()), tuple(t.stride()), t.storage_offset())
++
++    @staticmethod
++    def _scratch_inplace(schema):
++        # Never infer fixed storage from the alias annotation of an out argument.
++        slots = [a for a in schema.arguments if a.alias_info and a.alias_info.is_write]
++        if len(slots) != 1 or len(schema.returns) != 1:
++            return False
++        arg, ret = slots[0], schema.returns[0].alias_info
++        return (not arg.is_out and not arg.kwarg_only and arg.name == "self"
++                and schema.arguments[0].name == arg.name and ret is not None
++                and ret.is_write and len(ret.before_set) == 1
++                and ret.before_set == arg.alias_info.before_set)
++
+     def _take_write(self, schema, args, kw, read, keys):
+         targets = [args[i] if i < len(args) else kw.get(a.name)
+                    for i, a in enumerate(schema.arguments)
+@@ -1312,9 +1330,7 @@
+                 or not _int_same(slot[0], target) or target._is_view()
+                 or target.storage_offset() or not target.is_floating_point()):
+             return None
+-        written = next(a for a in schema.arguments if a.alias_info and a.alias_info.is_write)
+-        if (not schema.returns[0].alias_info
+-                or schema.returns[0].alias_info.before_set != written.alias_info.before_set):
++        if self._scratch_identity(target) != slot[2]:
+             return None
+         return target
+ 
+@@ -1322,6 +1338,7 @@
+         # All inputs were last used on origin. Publish their *current* state.
+         # Stream registration protects allocator reuse. The private key forces
+         # a join before any aliased access, even a read through a distinct view.
++        identity = self._scratch_identity(target)
+         self.side.wait_event(self.origin.record_event())
+         _int_count("scratch_wait")
+         try:
+@@ -1337,14 +1354,21 @@
+             _int_count("calls")
+             if _npu_ckpt_audit:
+                 _int_count("op_" + str(func))
+-            if not self._scratch_tensor(out) or not _int_same(out, target):
++            if (not self._scratch_tensor(out) or not _int_same(out, target)
++                    or self._scratch_identity(out) != identity):
++                self.disabled = True
+                 self.side.synchronize()
++                target.record_stream(self.origin)
++                if type(out) is torch.Tensor and out.device == self.origin.device:
++                    out.record_stream(self.origin)
+                 self.join()
+-                self.disabled = True
+                 _int_count("unexpected")
+             return out
+         except BaseException:
++            self.disabled = True
+             self.side.synchronize()
++            target.record_stream(self.origin)
++            self.join()
+             raise
+ 
+     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+@@ -1387,7 +1411,9 @@
+         if _scratch:
+             opaque_call = func.namespace != "aten" or len(keys) != len(read)
+             write = None
+-            if (regular and mutable and alias is not None and alias.is_write
++            if mutable and (not regular or not self._scratch_inplace(schema)):
++                move = False
++            elif (regular and mutable and alias is not None and alias.is_write
+                     and torch.Tag.dynamic_output_shape not in func.tags
+                     and torch.Tag.data_dependent_output not in func.tags):
+                 write = self._take_write(schema, args, kw, read, keys)
+@@ -1452,7 +1478,7 @@
+                     and out.is_floating_point() and not out._is_view()
+                     and not out.storage_offset() and _int_key(out) not in keys
+                     and _int_key(out) not in self.private and out.numel()):
+-                self.fresh[_int_key(out)] = (out.detach(), out._version)
++                self.fresh[_int_key(out)] = (out.detach(), out._version, self._scratch_identity(out))
+                 _int_count("scratch_fresh")
+             if not mutable and func.namespace == "aten":
+                 for x in (out if isinstance(out, (tuple, list)) else (out,)):

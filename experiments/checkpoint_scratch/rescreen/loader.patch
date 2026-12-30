@@ -1,0 +1,72 @@
+--- a/formal/audit_direct.sh
++++ b/rescreen/audit_direct.sh
+@@ -10,11 +10,11 @@
+ python3 -B - <<'PY'
+ import sys
+ from pathlib import Path
+-sys.path.insert(0,"formal")
++sys.path.insert(0,"rescreen")
+ from paired_summary_sc import require_prior, verify_live
+ require_prior(Path("."))
+ verify_live(Path("."))
+ PY
+ bash batch_addr.sh va1:sca:audit va2:sca:audit
+-docker exec -w "/job/$(basename "$PWD")" jd-hstu-infra-card89-20261211 python3 -B formal/audit_direct.py
++docker exec -w "/job/$(basename "$PWD")" jd-hstu-infra-card89-20261211 python3 -B rescreen/audit_direct.py
+ sha256sum -c scratch.sha256 protocol.sha256 frozen.sha256
+--- a/formal/paired_summary_sc.py
++++ b/rescreen/paired_summary_sc.py
+@@ -156,11 +156,13 @@
+     for file, field in (("preview.tgz", "archive_sha256"), ("refs/traces.sha256", "manifest_sha256")):
+         check(re.fullmatch("[a-f0-9]{64}", src[field]) and f"{src[field]}  {file}" in stamps,
+               ("Level2 capture digest", file))
+-    with (root/"short_scratch.csv").open(encoding="utf-8-sig", newline="") as f:
++    with (root/"rescreen/selected.csv").open(encoding="utf-8-sig", newline="") as f:
+         rows = list(csv.DictReader(f))
+     check([r["order"] for r in rows] == ["BS","SB"], "short order")
+     for i, row in enumerate(rows, 1):
+-        b, s = (100*max(load(root/f"s{i}{k}"/rank/"metrics.json")["synchronized_seconds"]
++        prefix=row["prefix"]
++        check(prefix in [p+str(i) for p in "stu"] and row["accepted"]=="1","short selection")
++        b, s = (100*max(load(root/f"{prefix}{k}"/rank/"metrics.json")["synchronized_seconds"]
+                         for rank in ("rank000", "rank001")) for k in "bs")
+         check((float(row["b_ms"]),float(row["s_ms"])) == (b,s)
+               and float(row["gain_pct"]) == 100*(b/s-1) > .2, ("short speed", i))
+@@ -179,9 +181,9 @@
+           and all(f"variant-sc{k}.sh" in expected for k in ARMS), "incomplete registration")
+     extra = {"store_profiles_addr.py","refs/screen_level2.json","sample.out","short_scratch.csv",
+              "guard.status","audit.status","sample.status","short.status","audit_scratch.json",
+-             "gb.log","gs.log","formal/audit_direct.sh",
+-             "formal/paired_sc.py","formal/paired_summary_sc.py","formal/diag_level0_sc.py",
+-             "formal/audit_direct.py","formal/plan.md"}
++             "gb.log","gs.log","rescreen/audit_direct.sh",
++             "rescreen/paired_sc.py","rescreen/paired_summary_sc.py","rescreen/diag_level0_sc.py",
++             "rescreen/audit_direct.py","rescreen/plan.md"}
+     names = ["vb1","vb2","vs"]
+     if arms=="as":
+         extra.update(("paired_bs.json","paired_bs_summary.csv","audit_direct.json"))
+@@ -190,7 +192,11 @@
+         extra.update(n+ext for ext in (".log",".exit",".devices",".before",".after"))
+         for rank in ("rank000","rank001"):
+             extra.update(f"{n}/{rank}/{p}" for p in ("metrics.json","runtime.json","deepspeed.json","samples.npz"))
+-    for n in ("s1b", "s1s", "s2s", "s2b"):
++    extra.update(("rescreen/input.sha256","rescreen/clean.py","formal/formal.sha256","formal/plan.md",
++                  "rescreen/attempts.csv","rescreen/selected.csv","rescreen/windows.csv","rescreen/times.json"))
++    for n in {k.rsplit("-",1)[0] for k in load(root/"rescreen/times.json")}:
++        check(re.fullmatch("[stu][12][bs]",n),n)
++        extra.update(n+suffix for suffix in (".devices",".exit",".log"))
+         extra.update(f"{n}/{rank}/metrics.json" for rank in ("rank000","rank001"))
+     result = {k:sha(root/k) for k in sorted(set(expected).union(extra))}
+     check(all(result[k]==v for k,v in expected.items()),
+--- a/formal/test_sc.py
++++ b/rescreen/test_sc.py
+@@ -250,7 +250,8 @@
+                 p=Path(n)/rank
+                 p.mkdir(parents=True)
+                 dispatch.save(p/"metrics.json",dict(synchronized_seconds=38 if n.endswith("b") else 37))
+-        write_csv(Path("short_scratch.csv"),[dict(order=o,b_ms=3800,s_ms=3700,gain_pct=100*(3800/3700-1))
++        Path("rescreen").mkdir(exist_ok=True)
++        write_csv(Path("rescreen/selected.csv"),[dict(order=o,prefix="s1" if o=="BS" else "s2",accepted=1,b_ms=3800,s_ms=3700,gain_pct=100*(3800/3700-1))
+                                                for o in ("BS","SB")])
+         reducer.check_screen(Path("."))
+         gate["pairs"][2]["saved_union_ms"]=0
