@@ -1,0 +1,61 @@
+--- a/overlay/checkpoint_scratch.py
++++ b/overlay/checkpoint_scratch.py
+@@ -1214,6 +1214,9 @@
+ # Experimental scheduling policy for fresh, private scratch storage.
+ # Requires an audited pure, single-stream checkpoint. Never mix policies.
+ _scratch = _ckpt_os.getenv("TORCH_NPU_CKPT_SCRATCH", "0") == "1"
++_epoch = _ckpt_os.getenv("TORCH_NPU_CKPT_EPOCH", "0") == "1"
++if _epoch and not _scratch:
++    raise ValueError("Checkpoint epochs require the scratch policy")
+ if _scratch:
+     if _int_enabled or _reuse_ready or _int_demand:
+         raise ValueError("Select at most one forward checkpoint policy")
+@@ -1251,7 +1254,8 @@
+             pool[origin.device] = module.Stream(device=origin.device)
+         self.side = pool[origin.device]
+         self.disabled = self.side == origin
+-        self.produced = {}  # StorageImpl -> retained tensor, version, ready event
++        self.produced = {}  # StorageImpl -> retained tensor, version, event or epoch, waited
++        self.origin_epoch = 0  # local to this frame, its owner and one side stream
+         self.private = {}   # live aliases for the original layout/version guard
+         # Never publish via a caller-visible TensorImpl. A same-layout alias
+         # may later be rebound with .data, bypassing the dispatcher. Hold one
+@@ -1340,6 +1344,9 @@
+         # a join before any aliased access, even a read through a distinct view.
+         identity = self._scratch_identity(target)
+         self.side.wait_event(self.origin.record_event())
++        if _epoch:
++            self.origin_epoch += 1
++            _int_count("epoch_advance")
+         _int_count("scratch_wait")
+         try:
+             for k, x in zip(keys, read):
+@@ -1484,7 +1491,8 @@
+                 for x in (out if isinstance(out, (tuple, list)) else (out,)):
+                     if (self.plain(x) and not x._is_view() and _int_key(x) not in keys
+                             and _int_key(x) not in self.produced and _int_key(x) not in self.private):
+-                        self.produced[_int_key(x)] = (x, x._version, self.origin.record_event(), False)
++                        mark = self.origin_epoch if _epoch else self.origin.record_event()
++                        self.produced[_int_key(x)] = (x, x._version, mark, False)
+                         _int_count("ready")
+             return out
+         for x, k in zip(read, keys):
+@@ -1494,7 +1502,17 @@
+                 # alive even after a join. A write invalidates the entire
+                 # entry, including this record of an earlier wait.
+                 tensor, version, event, waited = self.produced[k]
+-                if _reuse_ready and waited:
++                if _epoch:
++                    if event == self.origin_epoch:
++                        # No prior transfer covers this version. Publish the
++                        # current origin prefix before permitting any side read.
++                        self.side.wait_event(self.origin.record_event())
++                        self.origin_epoch += 1
++                        _int_count("epoch_advance")
++                        _int_count("wait")
++                    else:
++                        _int_count("epoch_covered")
++                elif _reuse_ready and waited:
+                     _int_count("reuse")
+                 else:
+                     self.side.wait_event(event)
