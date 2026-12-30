@@ -1,0 +1,206 @@
+--- /dev/null
++++ b/torch_npu/csrc/core/npu/RecordGate.h
+@@ -0,0 +1,104 @@
++#pragma once
++// A pending registration is owned by the waiting thread. The existing
++// event_unrecorded_count_mutex_ serializes the list, wake, and removal.
++// The counter map remains the only completion predicate.
++#if defined(__linux__) && defined(__aarch64__)
++#include <asm/hwcap.h>
++#include <sys/auxv.h>
++#include <linux/futex.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#include <time.h>
++#include <cstdint>
++#include <cstdlib>
++#include <mutex>
++
++namespace c10_npu {
++namespace record_gate {
++inline bool enabled() noexcept
++{
++    // Only Linux with the periodic Arm event stream + self-synchronized
++    // counter. Do not use an untimed WFE on other systems.
++    static const bool on = [] {
++        const char* s = std::getenv("TORCH_NPU_RECORD_GATE");
++        return s && s[0]=='1' && s[1]==0 &&
++               (getauxval(AT_HWCAP) & HWCAP_EVTSTRM) != 0 &&
++               (getauxval(AT_HWCAP2) & (1UL << 19)) != 0;
++    }();
++    return on;
++}
++inline uint64_t ticks() noexcept
++{
++    uint64_t t;
++    asm volatile("mrs %0, S3_3_C14_C0_6" : "=r"(t) :: "memory"); // CNTVCTSS_EL0
++    return t;
++}
++inline uint64_t brief() noexcept
++{
++    uint64_t freq;
++    asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
++    return freq / 50000; // nominal 20 us. A final WFE can last one event period longer.
++}
++
++struct alignas(64) Waiter {
++    // 0 = monitoring, 1 = entering kernel wait, 2 = recheck predicate
++    uint32_t state = 0;
++    const void* key;
++    Waiter* next;
++    int park() noexcept
++    {
++        const auto budget = brief();
++        const auto start = ticks();
++        for (;;) {
++            uint32_t s;
++            // An exclusive read arms this CPU's monitor. The notifier's
++            // release update clears the reservation and generates an event.
++            // Linux EVTSTRM also wakes after migration or a lost reservation.
++            asm volatile("ldaxr %w0, [%1]\n"
++                         "cbnz %w0, 1f\n"
++                         "wfe\n"
++                         "1: clrex" : "=&r"(s) : "r"(&state) : "memory");
++            if (s != 0) return 0;
++            if (ticks() - start >= budget) break;
++        }
++        uint32_t open = 0;
++        if (!__atomic_compare_exchange_n(&state, &open, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            return 0;
++        // After publication of state=1 the notifier wakes exactly this word.
++        // FUTEX_WAIT checks it atomically. Timeouts and EINTR just recheck.
++        const timespec timeout{0, 20000000L};
++        const long rc = syscall(SYS_futex, &state, FUTEX_WAIT_PRIVATE, 1, &timeout, nullptr, 0);
++        return rc == 0 ? 1 : 2;
++    }
++    void notify() noexcept
++    {
++        if (__atomic_exchange_n(&state, 2u, __ATOMIC_RELEASE) == 1u)
++            syscall(SYS_futex, &state, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
++    }
++};
++
++class List {
++    Waiter* head_ = nullptr;
++public:
++    // Both methods require the same mutex on entry and return.
++    int sleep(std::unique_lock<std::mutex>& lock, const void* key) noexcept
++    {
++        Waiter w{0, key, head_};
++        head_ = &w;
++        lock.unlock();
++        const int rc = w.park();
++        lock.lock();
++        Waiter** p = &head_;
++        while (*p != &w) p = &(*p)->next;
++        *p = w.next;
++        return rc;
++    }
++    void wake(const void* key, bool all = false) noexcept
++    {
++        for (Waiter* w = head_; w; w = w->next)
++            if (all || w->key == key) w->notify();
++    }
++};
++} // namespace record_gate
++} // namespace c10_npu
++#endif
+--- a/torch_npu/csrc/core/npu/NPUEventManager.h
++++ b/torch_npu/csrc/core/npu/NPUEventManager.h
+@@ -22,6 +22,7 @@
+     void IncreaseUnrecordedCount(aclrtEvent event);
+     void DecreaseUnrecordedCount(aclrtEvent event);
+     bool IsEventRecorded(aclrtEvent event);
++    void WaitUntilRecorded(aclrtEvent event);
+     void IncreaseUnwaitedCount(aclrtEvent event);
+     void DecreaseUnwaitedCount(aclrtEvent event);
+     bool IsEventWaited(aclrtEvent event);
+--- a/torch_npu/csrc/core/npu/NPUEvent.cpp
++++ b/torch_npu/csrc/core/npu/NPUEvent.cpp
+@@ -209,8 +209,7 @@
+         bool task_queue_enable = c10_npu::option::OptionsManager::GetTaskQueueEnable();
+         if (task_queue_enable) {
+             NPUEventManager& mgr = c10_npu::NPUEventManager::GetInstance();
+-            while (!mgr.IsEventRecorded(event_)) {
+-            }
++            mgr.WaitUntilRecorded(event_);
+         }
+         NPU_CHECK_ERROR(aclrtSynchronizeEvent(event_));
+         ASCEND_LOGI("Event: aclrtSynchronizeEvent is successfully executed, event=%p", event_);
+--- a/torch_npu/csrc/core/npu/NPUEventManager.cpp
++++ b/torch_npu/csrc/core/npu/NPUEventManager.cpp
+@@ -5,7 +5,18 @@
+ #include "torch_npu/csrc/sanitizer/NPUTrace.h"
+ #endif
+ 
++#include "torch_npu/csrc/core/npu/RecordGate.h"
++#include <cstdio>
++#include <cstdlib>
++
+ namespace c10_npu {
++#if defined(__linux__) && defined(__aarch64__)
++namespace {
++// NPUEventManager is a singleton. List access always holds its original
++// event_unrecorded_count_mutex_. No change to the layout of the manager.
++record_gate::List pendingRecords;
++}
++#endif
+ 
+ NPUEventManager::NPUEventManager() : thread_pool_(std::make_shared<c10::TaskThreadPool>(5)){};
+ 
+@@ -132,10 +143,45 @@
+         (void *) event, PTA_ERROR(ErrCode::INTERNAL));
+     if (it->second == 1) {
+         event_unrecorded_count_.erase(event);
++#if defined(__linux__) && defined(__aarch64__)
++        pendingRecords.wake(event);
++#endif
+         ASCEND_LOGD("Event: unrecorded count decrease, now=%d.", 0);
+     } else {
+         it->second--;
+         ASCEND_LOGD("Event: unrecorded count decrease, now=%d.", it->second);
++    }
++}
++
++void NPUEventManager::WaitUntilRecorded(aclrtEvent event)
++{
++#if defined(__linux__) && defined(__aarch64__)
++    static const bool audit = [] {
++        const char* v = std::getenv("TORCH_NPU_RECORD_AUDIT");
++        return v && v[0] == '1' && v[1] == 0;
++    }();
++    if (record_gate::enabled()) {
++        int counts[3] = {0, 0, 0};
++        std::unique_lock<std::mutex> guard(event_unrecorded_count_mutex_);
++        while (event_unrecorded_count_.find(event) != event_unrecorded_count_.end()) {
++            const int kind = pendingRecords.sleep(guard, event);
++            if (audit) ++counts[kind];
++        }
++        guard.unlock();
++        if (audit)
++            std::fprintf(stderr, "RECORD_GATE %d on 1 brief %d woke %d recheck %d\n",
++                         int(getpid()), counts[0], counts[1], counts[2]);
++        return;
++    }
++    if (audit) {
++        uint64_t misses = 0;
++        while (!IsEventRecorded(event)) ++misses;
++        std::fprintf(stderr, "RECORD_GATE %d on 0 misses %llu\n",
++                     int(getpid()), static_cast<unsigned long long>(misses));
++        return;
++    }
++#endif
++    while (!IsEventRecorded(event)) {
+     }
+ }
+ 
+@@ -191,6 +237,9 @@
+ {
+     std::lock_guard<std::mutex> guard(event_unrecorded_count_mutex_);
+     event_unrecorded_count_.clear();
++#if defined(__linux__) && defined(__aarch64__)
++    pendingRecords.wake(nullptr, true);
++#endif
+ }
+ 
+ void NPUEventManager::AddIpcEvent(aclrtEvent event)
