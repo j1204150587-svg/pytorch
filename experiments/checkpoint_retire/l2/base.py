@@ -1,0 +1,216 @@
+"""Strict S/U checks. Raw ATen scopes and asynchronous Host destroy events are reported separately."""
+from collections import Counter, defaultdict
+import csv
+import io
+import json
+from math import ceil
+from pathlib import Path
+from statistics import mean, median
+import sys
+import traceback
+
+sys.dont_write_bytecode = True
+from ingest import DEVICES, RUNS, STEPS, digest, one, packed, require, sha, sources
+from review import process
+from windows import mark
+from costs import account
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+SAME = ("queue","service","acl","extended_acl","comm","comm_tasks","noncompute","logical","replay")
+SAME += ("stream","physical","event_slots","queue_except_destroy","service_except_destroy",
+         "launch_and_events","stream_work","stream_all")
+PAIRS = (("ds","du","SU"), ("d2s","d2u","US"))
+REPEATS = (("ds","d2s","SS"), ("du","d2u","UU"))
+METRICS = ("forward_mode_spans","forward_mode_union_ms","source_wait_ms","first_source_wait_ms",
+           "inverse_source_wait_ms","input_to_linear_ms","sort_to_gather2_free_ms","union_ms","trace_union_ms","main_ms","replay_ms","auxiliary_ms","host_forward_ms",
+           "stage_ms","free_ms","computing_ms","nonoverlap_comm_ms","input_free_ms",
+           "noninput_free_ms","cast_to_zero_ms","sort_to_memset_ms","sort_to_cumsum_end_ms",
+           "fill_to_memset_ms","linear_to_cumsum_end_ms","sort_to_gmm1_ms","gmm1_to_gmm2_end_ms",
+           "second_tail_ms","sort_to_gather2_ms","sort_to_gather2_end_ms","forward_span_ms",
+           "first_free_ms","second_free_ms","div_ms","gather1_ms","linear_ms","primary_ms",
+           "range_ms","inverse_ms","first_wait_ms","first_wait_on_primary_ms","first_ready_gap_ms",
+           "second_wait_ms","second_ready_gap_ms","host_sort_to_cumsum_ms","host_sort_to_gather2_ms")
+
+
+def exception(out, name, device, exc):
+    e = traceback.extract_tb(exc.__traceback__)[-1]
+    out["issues"].append(dict(run=name, device=device, step="",frame="",
+        test=f"{Path(e.filename).name} {e.name}:{e.lineno}", actual=f"{type(exc).__name__} {str(exc)[:1200]}",
+        expected="complete export and valid connections"))
+
+
+def select(rows, run, device):
+    return [x for x in rows if x["run"]==run and x["device"]==device]
+
+
+def aggregate(run,d,out):
+    tag = dict(run=run,device=d)
+    merged = {}
+    for name in ("steps","intervals","counts"):
+        rows = select(out[name],run,d)
+        if not mark(out,tag,name+" steps",[x["step"] for x in rows],list(STEPS)):
+            return None
+        for row in rows:
+            merged.setdefault(row["step"],{}).update(row)
+    stats = dict(**tag)
+    for k,value in merged[4].items():
+        if isinstance(value,(float,int)) and k not in ("step","device","replay_stream","auxiliary_stream"):
+            stats[k] = mean(row[k] for row in merged.values())
+    stats["free_pct"] = 100*sum(x["free_ms"] for x in merged.values())/sum(x["stage_ms"] for x in merged.values())
+    for label,source in (("gather1_on_primary","gather1"),("inverse_on_main","inverse"),
+                         ("div_on_primary","div"),("first_wait_on_primary","first_wait")):
+        numerator = stats[label+"_ms"]
+        denominator = stats[source+"_ms"]
+        stats[label+"_of_"+source+"_pct"] = 100*numerator/denominator if denominator else ""
+    out["means"].append(stats)
+    return merged
+
+
+def compare(left,right,order,d,seq,merged,out,repeat):
+    pair = dict(order=order,control=left,candidate=right,device=d)
+    keys = [(r,d) for r in (left,right)]
+    if not all(k in seq for k in keys):
+        return
+    tag = dict(run=left+"/"+right,device=d)
+    a,b = [seq[k] for k in keys]
+    row = dict(**pair)
+    passed = True
+    for key,x in a.items():
+        y = b[key]
+        same = x==y
+        row["same_"+key] = same
+        required = key in SAME or (repeat and key == "aten")
+        if not same:
+            i = next((i for i,(u,v) in enumerate(zip(x,y)) if u!=v),min(len(x),len(y)))
+            out["differences"].append(dict(**pair,category=key,required=required,
+                first_index=i,control_n=len(x),candidate_n=len(y),
+                control_around=packed(x[max(0,i-2):i+3]),candidate_around=packed(y[max(0,i-2):i+3])))
+            if required:
+                passed = False
+                mark(out,tag,"mismatch "+key+" at "+str(i),y[i:i+1],x[i:i+1])
+    for key in ("aten","raw_queue"):
+        aa,bb = Counter(a[key]),Counter(b[key])
+        for n in sorted(aa.keys()|bb.keys()):
+            if aa[n]!=bb[n]:
+                out["count_changes"].append(dict(**pair,category=key,name=n,control_n=aa[n],
+                    candidate_n=bb[n],delta=bb[n]-aa[n]))
+    records = [one(select(out["submitted"],run,d),run,d) for run in (left,right)]
+    for name in ("enqueue","non_event","kernels","hostargs","handle","copies","comm","destroy",
+                 "wait_api","record_api","event_wait","event_record","physical"):
+        row[name+"_delta"] = records[1][name]-records[0][name]
+    for name in ("non_event","kernels","hostargs","handle","copies","comm","record_api",
+                 "wait_api","event_record","event_wait","physical"):
+        passed &= mark(out,tag,"unchanged "+name,row[name+"_delta"],0)
+    passed &= mark(out,tag,"physical delta limited to events",row["physical_delta"],
+                  row["event_wait_delta"]+row["event_record_delta"])
+    row["sequence_checks_pass"] = passed
+    out["checks"].append(row)
+    if repeat or any(merged.get(k) is None for k in keys):
+        return
+    a,b = [merged[k] for k in keys]
+    for step in STEPS:
+        delta = dict(**pair,step=step)
+        for name in METRICS:
+            delta["saved_"+name] = round(a[step][name]-b[step][name],9)
+        out["deltas"].append(delta)
+    result = dict(**pair)
+    for name in METRICS:
+        base = mean(x[name] for x in a.values())
+        test = mean(x[name] for x in b.values())
+        result["control_"+name] = base
+        result["candidate_"+name] = test
+        result["saved_"+name] = round(base-test,9)
+    result.update(primary_gather_frames=sum(x["primary_gather_overlaps"] for x in b.values()),
+        inverse_before_gmm2_frames=sum(x["inverse_ready_before_gmm2"] for x in b.values()),
+        candidate_overlap_ms=mean(x["first_overlap_ms"] for x in b.values()),
+        candidate_gather_on_primary_ms=mean(x["gather1_on_primary_ms"] for x in b.values()),
+        candidate_inverse_on_main_ms=mean(x["inverse_on_main_ms"] for x in b.values()))
+    out["pairs"].append(result)
+
+
+def timing(out):
+    delays = defaultdict(list)
+    for name in ("links","events"):
+        for row in out[name]:
+            if row["role"]=="other":
+                continue
+            for field in ("enqueue_us","signed_wait_us","service_us","api_us","dequeue_lead_us","hardware_us"):
+                key = (row["run"],row["device"],row["role"],field)
+                delays[key].append(row[field])
+    for (r,d,role,name),values in sorted(delays.items()):
+        vals = sorted(values)
+        n = len(vals)
+        out["latency"].append(dict(run=r,device=d,role=role,metric=name,n=n,mean=mean(vals),
+            minimum=vals[0],p50=median(vals),p95=vals[ceil(.95*n)-1],
+            p99=vals[ceil(.99*n)-1],maximum=vals[-1]))
+
+
+def analyze(args):
+    out,seq,merged = defaultdict(list),{},{}
+    runs = RUNS
+    planned = {(r,d) for r in runs for d in DEVICES}
+    try:
+        for r,d,files,refs in sources(args,out):
+            before = len(out["issues"])
+            try:
+                seq[r,d] = process(r,d,files,refs,out)
+                merged[r,d] = aggregate(r,d,out)
+                print(r,d,"new differences",len(out["issues"])-before,flush=True)
+            except Exception as e:
+                exception(out,r,d,e)
+                print(r,d,"incomplete",str(e)[:320],flush=True)
+            del files
+    except Exception as e:
+        exception(out,"sources","",e)
+    mark(out,{},"completed rank exports",sorted(seq),sorted(planned))
+    for left,right,order in PAIRS + REPEATS:
+        for d in DEVICES:
+            try:
+                compare(left,right,order,d,seq,merged,out,order in ("SS","UU"))
+            except Exception as e:
+                exception(out,left+"/"+right,d,e)
+    timing(out)
+    mark(out,{},"verified file count",len(out["inputs"]),3*len(planned))
+    mark(out,{},"frame coverage",len(out["frames"]),84*len(planned))
+    mark(out,{},"pair count",len(out["pairs"]),len(planned)//2)
+    if len(out["frames"])==84*len(planned):
+        try:
+            account(out)
+        except Exception as e:
+            exception(out,"accounting","",e)
+    clean = not out["issues"]
+    heads = ("order","device","saved_forward_mode_spans","saved_forward_mode_union_ms","saved_union_ms","saved_sort_to_cumsum_end_ms","saved_fill_to_memset_ms",
+             "saved_second_tail_ms","saved_sort_to_gather2_ms","primary_gather_frames",
+             "candidate_gather_on_primary_ms","candidate_inverse_on_main_ms")
+    results = [{k:row[k] for k in heads} for row in out["pairs"]]
+    valid = clean
+    summary = dict(self_test=False,runs=runs,inputs=len(out["inputs"]),frames=len(out["frames"]),
+        sources=out["sources"],structural_pass=clean,issue_count=len(out["issues"]),
+        first_issue=out["issues"][0] if out["issues"] else None,pairs=results,
+        su_us_kernel_union_shorter=valid and all(r["saved_union_ms"]>0 for r in results),
+        su_us_first_window_shorter=valid and all(r["saved_sort_to_cumsum_end_ms"]>0 for r in results),
+        su_us_second_window_shorter=valid and all(r["saved_second_tail_ms"]>0 for r in results),
+        assessed_training_or_level0=False)
+    return out,summary
+
+
+def report(args,out,summary):
+    payload = {}
+    for name, rows in out.items():
+        if not rows:
+            continue
+        buf = io.StringIO()
+        wr = csv.DictWriter(buf,fieldnames=list(rows[0]),lineterminator="\n")
+        wr.writeheader()
+        wr.writerows(rows)
+        payload[name+".csv"] = buf.getvalue().encode("utf8")
+    payload["summary.json"] = (json.dumps(summary,indent=2,allow_nan=False)+"\n").encode("utf8")
+    payload["results.sha256"] = "".join(f"{sha(data)}  {name}\n" for name,data in sorted(payload.items())).encode()
+    for name,data in payload.items():
+        target = args.out/name
+        if args.check:
+            require(target.read_bytes()==data,"result differs",name)
+        else:
+            with target.open("xb") as fp:
+                fp.write(data)
