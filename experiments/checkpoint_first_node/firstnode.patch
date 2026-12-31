@@ -1,0 +1,76 @@
+--- a/torch/utils/checkpoint.py
++++ b/torch/utils/checkpoint.py
+@@ -1228,6 +1228,54 @@
+ _npu_ckpt_progress = _ckpt_progress_config()
+ 
+ 
++
++# This only adds ordering between operations already enqueued on this worker.
++# Never keep a reference to a Node, a ticket, or an autograd graph in TLS.
++_npu_ckpt_first_node = (
++    _ckpt_os.getenv("TORCH_NPU_CKPT_FIRST_NODE", "0") == "1"
++    and _npu_ckpt_enable and _npu_ckpt_bound and _npu_ckpt_progress is None
++    and hasattr(torch._C, "_current_autograd_node")
++)
++
++
++class _NpuFirstNode:
++    def __init__(self, ticket, side, previous):
++        self.first = None
++        self.closed = False
++        self.key = object()
++        _npu_ckpt_tls.first_node = (ticket.gid, ticket.origin, self.key, None)
++        if previous is not None and previous[:2] == (ticket.gid, ticket.origin):
++            event = previous[3]
++            if event is not None:
++                side.wait_event(event)
++                if _npu_ckpt_audit:
++                    _npu_ckpt_counts["node_wait"] += 1
++
++    def consumed(self, ticket, stream):
++        if self.closed:
++            return
++        current = getattr(_npu_ckpt_tls, "first_node", None)
++        if (current is None or current[2] is not self.key or stream != ticket.origin
++                or ticket.gid != torch._C._current_graph_task_id()
++                or ticket.module.is_current_stream_capturing()):
++            self.closed = True
++            return
++        # A changed sequence number means we have left the previous consumer.
++        # Non-unique numbers can only defer or suppress this optional fence.
++        node = torch._C._current_autograd_node()
++        if node is None or not hasattr(node, "_sequence_nr"):
++            self.closed = True
++            return
++        seq = node._sequence_nr()
++        if self.first is None:
++            self.first = seq
++        elif seq != self.first:
++            self.closed = True
++            _npu_ckpt_tls.first_node = (*current[:3], stream.record_event())
++            if _npu_ckpt_audit:
++                _npu_ckpt_counts["node_record"] += 1
++
++
+ class _NpuReplayPacing:
+     """A soft dependency on already issued work. Never carries tensors."""
+ 
+@@ -1323,6 +1371,9 @@
+ 
+ @contextlib.contextmanager
+ def _npu_ckpt_replay(frame, gid, args):
++    if _npu_ckpt_first_node:
++        previous = getattr(_npu_ckpt_tls, "first_node", None)
++        _npu_ckpt_tls.first_node = None
+     ticket = getattr(frame, "_npu_ckpt_ticket", None)
+     reason = None
+     if not _npu_ckpt_enable:
+@@ -1366,6 +1417,8 @@
+         if _npu_ckpt_progress is not None:
+             ticket.pacing = _NpuReplayPacing(ticket, side, len(frame.weak_holders))
+         side.wait_event(ticket.ready)
++        if _npu_ckpt_first_node:
++            ticket.pacing = _NpuFirstNode(ticket, side, previous)
+         for tensor in tensors:
+             tensor.record_stream(side)
+         if _npu_ckpt_audit:
