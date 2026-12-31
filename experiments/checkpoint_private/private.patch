@@ -1,0 +1,40 @@
+--- a/torch/utils/checkpoint.py
++++ b/torch/utils/checkpoint.py
+@@ -1216,6 +1216,11 @@
+ _scratch = _ckpt_os.getenv("TORCH_NPU_CKPT_SCRATCH", "0") == "1"
+ _epoch = _ckpt_os.getenv("TORCH_NPU_CKPT_EPOCH", "0") == "1"
+ _retire = _ckpt_os.getenv("TORCH_NPU_CKPT_RETIRE", "0") == "1"
++_private_only = _ckpt_os.getenv("TORCH_NPU_CKPT_PRIVATE", "0") == "1"
++if _private_only and (_scratch or _epoch or _retire or _int_enabled or _reuse_ready or _int_demand):
++    raise ValueError("Private factory scheduling cannot be mixed with another forward policy")
++if _private_only:
++    _int_enabled = _int_demand = True
+ if _retire and (not _scratch or _epoch):
+     raise ValueError("Checkpoint retirement requires SCRATCH=1 and EPOCH=0")
+ if _epoch and not _scratch:
+@@ -1418,6 +1423,16 @@
+                           and kw.get("dtype", torch.int64) in _int_types)))
+         keys = [_int_key(x) for x in read if type(x) in (torch.Tensor, torch.nn.Parameter) and x.layout == torch.strided
+                 and x.device == self.origin.device]
++        if _private_only:
++            # Ordinary arithmetic and all writes to origin-owned storage stay
++            # on origin. Only fresh nonaliasing factories and subsequent writes
++            # to an already guarded private allocation can enter this lane.
++            move = (move and len(keys) == len(read)
++                    and torch.Tag.dynamic_output_shape not in func.tags
++                    and torch.Tag.data_dependent_output not in func.tags
++                    and ((not mutable and alias is None and self._allocation(schema))
++                         or (mutable and self._scratch_inplace(schema)
++                             and len(keys) == len(set(keys)))))
+         if _scratch:
+             opaque_call = func.namespace != "aten" or len(keys) != len(read)
+             write = None
+@@ -1879,7 +1894,7 @@
+                 state = getattr(frame, "_npu_ckpt_demand", None)
+                 if state is not None and state.waiting:
+                     state.trigger(frame, x)
+-                elif (_retire and state is not None and state.branch is not None
++                elif ((_private_only or _retire) and state is not None and state.branch is not None
+                       and state.branch._allocations):
+                     state.retire(frame, x)
+             return holder
